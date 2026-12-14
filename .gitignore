@@ -1,0 +1,16 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+state/
+gen/
+.env
+*.env
+.ruff_cache/
+dist/
+# Keys and credentials never belong in this repository.
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx

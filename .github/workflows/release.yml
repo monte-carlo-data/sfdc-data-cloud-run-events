@@ -1,0 +1,123 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds both zips from that commit and publishes them, with their SHA-256
+# files, as the GitHub Release for the tag. The tag must match app.__version__.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Tag matches app.__version__, repository is public
+        env:
+          TAG: ${{ github.ref_name }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          # Customers download the zips, template and module anonymously from this repository.
+          if [ "$PRIVATE" = "true" ]; then echo "::error::Make the repository public before releasing"; exit 1; fi
+          # Every release pin (templates, Terraform module, example and test, docs) must match too.
+          python scripts/check_versions.py --tag "$TAG"
+      - name: Test
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements-dev.lock
+          mkdir -p gen
+          .venv/bin/python -m grpc_tools.protoc -Iproto --python_out=gen --grpc_python_out=gen proto/pubsub_api.proto
+          PYTHONPATH=.:gen .venv/bin/python -m pytest -q tests
+      - name: Build
+        run: PYTHON=python scripts/build.sh "${{ matrix.arch }}"
+      - name: Import every module and the handler in the Lambda image
+        run: scripts/smoke_test.sh --require-handler dist/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zip-${{ matrix.arch }}
+          path: dist/
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zip-*
+          path: dist
+          merge-multiple: true
+      - name: Check the SHA-256 files
+        working-directory: dist
+        run: sha256sum -c ./*.sha256
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Deployment zips for the Salesforce Data Cloud run-events collector ${TAG}."
+            echo "See docs/deployment.md to deploy or upgrade. SHA-256:"
+            echo
+            echo '```'
+            cat dist/*.sha256
+            echo '```'
+          } > notes.md
+          files=(dist/*.zip dist/*.sha256 src/deploy/cloudformation/sfdc-run-events.yaml)
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # A draft until the attestation exists; published in the last step.
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "$TAG" --notes-file notes.md "${files[@]}"
+            exit 0
+          fi
+          # Re-run: never replace a file the release already has. Upload missing files only, and
+          # stop if a file this run built differs from the one already published.
+          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          mkdir -p published
+          for f in "${files[@]}"; do
+            name="$(basename "$f")"
+            if ! grep -qx "$name" <<<"$existing"; then
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$f"
+            else
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir published
+              cmp "published/$name" "$f" \
+                || { echo "::error::$name differs from the published one; not changing the release"; exit 1; }
+            fi
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.zip
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

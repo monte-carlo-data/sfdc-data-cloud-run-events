@@ -1,0 +1,9 @@
+# Direct runtime dependencies of the Lambda. Exact versions and hashes live in the lock file.
+# Build-only: grpcio-tools (generates the Pub/Sub stubs from proto/pubsub_api.proto).
+grpcio>=1.66
+protobuf>=5.28
+avro>=1.12
+PyJWT>=2.9
+cryptography>=43
+certifi
+boto3>=1.35

@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Superseded pull request runs are cancelled; every commit on main gets a full run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+      - name: Lock files match requirements.txt
+        run: |
+          # Compares pinned names and versions only: PyPI can add a wheel (and so a hash) to a
+          # version that is already pinned, which shouldn't fail unrelated changes.
+          pins() { git show "HEAD:$1" | grep -E '^[A-Za-z0-9._-]+==' | sed 's/ .*//'; }
+          scripts/lock.sh
+          for f in requirements.lock requirements-dev.lock; do
+            diff <(pins "$f") <(grep -E '^[A-Za-z0-9._-]+==' "$f" | sed 's/ .*//') \
+              || { echo "::error::$f is out of date. Run scripts/lock.sh and commit the result."; exit 1; }
+          done
+      - name: Release pins match app.__version__
+        run: python scripts/check_versions.py
+      - name: NOTICE lists every bundled package
+        run: python scripts/check_notice.py
+      - name: Install
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements-dev.lock
+      - name: Ruff
+        run: .venv/bin/ruff check .
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh deploy/terraform/fetch_package.sh
+      - name: Tests
+        run: |
+          mkdir -p gen
+          .venv/bin/python -m grpc_tools.protoc -Iproto --python_out=gen --grpc_python_out=gen proto/pubsub_api.proto
+          PYTHONPATH=.:gen .venv/bin/python -m pytest -q tests
+
+  templates:
+    name: Deployment templates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+      - name: cfn-lint
+        run: uvx cfn-lint==1.60.1 deploy/cloudformation/*.yaml
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.16.4"
+          terraform_wrapper: false
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff deploy/terraform
+      - name: terraform validate and test
+        working-directory: deploy/terraform
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build twice and compare
+        run: |
+          PYTHON=python scripts/build.sh "${{ matrix.arch }}"
+          first="$(cat dist/*.sha256)"
+          PYTHON=python scripts/build.sh "${{ matrix.arch }}"
+          second="$(cat dist/*.sha256)"
+          echo "$first"
+          if [ "$first" != "$second" ]; then echo "::error::Two builds of the same commit differ"; echo "$second"; exit 1; fi
+      - name: Import every module in the Lambda image
+        run: scripts/smoke_test.sh dist/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zip-${{ matrix.arch }}
+          path: dist/
+          retention-days: 7

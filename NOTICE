@@ -1,0 +1,53 @@
+NOTICE
+======
+
+sfdc-data-cloud-run-events
+Copyright 2026 Monte Carlo AI, Inc.
+
+This product includes software developed at Monte Carlo AI, Inc.
+(https://montecarlo.ai).
+
+
+--------------------------------------------------------------------------------
+Third-party components
+--------------------------------------------------------------------------------
+
+The release zips (sfdc-run-events-<version>-<arch>.zip) bundle the third-party
+Python packages below, at the exact versions pinned in requirements.lock. Each
+package keeps its own license text and notices inside the zip (in its
+`*.dist-info` directory; for avro, `avro/LICENSE` and `avro/NOTICE`) and remains
+subject to its own license.
+
+  Package             License                      Source
+  avro                Apache-2.0                   https://github.com/apache/avro
+  certifi             MPL-2.0                      https://github.com/certifi/python-certifi
+  cffi                MIT-0                        https://github.com/python-cffi/cffi
+  cryptography        Apache-2.0 OR BSD-3-Clause   https://github.com/pyca/cryptography
+  grpcio              Apache-2.0                   https://github.com/grpc/grpc
+  protobuf            BSD-3-Clause                 https://github.com/protocolbuffers/protobuf
+  pycparser           BSD-3-Clause                 https://github.com/eliben/pycparser
+  PyJWT               MIT                          https://github.com/jpadilla/pyjwt
+  typing-extensions   PSF-2.0                      https://github.com/python/typing_extensions
+
+Some of these packages statically link further open-source libraries into their
+compiled extensions. Licenses below are those of the versions the pinned wheels bundle:
+
+  In          Library     License              Source
+  cffi        libffi      MIT                  https://github.com/libffi/libffi
+  cryptography OpenSSL    Apache-2.0           https://github.com/openssl/openssl
+  cryptography Rust crates MIT, Apache-2.0, BSD-3-Clause, Unicode-3.0 (each crate listed with its license
+                          in cryptography-*.dist-info/sboms/ in the zip)
+  grpcio      BoringSSL   Apache-2.0           https://boringssl.googlesource.com/boringssl
+  grpcio      zlib        Zlib                 https://github.com/madler/zlib
+  grpcio      c-ares      MIT                  https://github.com/c-ares/c-ares
+  grpcio      Abseil      Apache-2.0           https://github.com/abseil/abseil-cpp
+  grpcio      RE2         BSD-3-Clause         https://github.com/google/re2
+  grpcio      upb         BSD-3-Clause         https://github.com/protocolbuffers/protobuf
+  grpcio      utf8_range  MIT                  https://github.com/protocolbuffers/protobuf
+  grpcio      address_sorting BSD-3-Clause     https://github.com/grpc/grpc (third_party/address_sorting)
+
+certifi is distributed unmodified; its source is available at the URL above.
+
+proto/pubsub_api.proto is Salesforce's Pub/Sub API definition
+(https://github.com/forcedotcom/pub-sub-api), published under CC0-1.0. The
+Python client code in the zips is generated from it at build time.

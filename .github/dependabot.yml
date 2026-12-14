@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # Keeps the commit SHAs that pin each action current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

@@ -1,0 +1,193 @@
+# Plan-only checks with mocked providers: no AWS account or credentials needed.
+# Run with: terraform -chdir=deploy/terraform test
+
+mock_provider "aws" {
+  mock_data "aws_partition" {
+    defaults = { partition = "aws" }
+  }
+  mock_data "aws_region" {
+    defaults = { region = "us-east-1" }
+  }
+  mock_data "aws_caller_identity" {
+    defaults = { account_id = "111122223333" }
+  }
+  mock_data "aws_iam_policy_document" {
+    defaults = { json = "{}" }
+  }
+}
+
+mock_provider "external" {}
+
+variables {
+  package_path                   = "tests/empty.zip"
+  salesforce_secret_arn          = "arn:aws:secretsmanager:us-east-1:111122223333:secret:example/salesforce-AbCdEf"
+  monte_carlo_secret_arn         = "arn:aws:secretsmanager:us-east-1:111122223333:secret:example/monte-carlo-AbCdEf"
+  monte_carlo_etl_container_uuid = "00000000-0000-0000-0000-000000000000"
+}
+
+run "defaults" {
+  command = plan
+
+  assert {
+    condition     = aws_lambda_function.this.handler == "app.handler.handler" && aws_lambda_function.this.runtime == "python3.12"
+    error_message = "handler or runtime changed"
+  }
+  assert {
+    condition     = aws_lambda_function.this.memory_size == 512 && aws_lambda_function.this.timeout == 50
+    error_message = "memory or timeout changed"
+  }
+  assert {
+    condition     = aws_lambda_function.this.reserved_concurrent_executions == 1
+    error_message = "reserved concurrency must be 1"
+  }
+  assert {
+    condition     = aws_lambda_function.this.architectures == tolist(["arm64"])
+    error_message = "arm64 must be the default"
+  }
+  assert {
+    condition     = aws_scheduler_schedule.this.schedule_expression == "rate(1 minute)" && aws_scheduler_schedule.this.state == "ENABLED"
+    error_message = "schedule must run every minute"
+  }
+  assert {
+    condition     = aws_scheduler_schedule.this.target[0].retry_policy[0].maximum_retry_attempts == 0
+    error_message = "schedule retries must be off"
+  }
+  assert {
+    condition     = aws_lambda_function_event_invoke_config.this.maximum_retry_attempts == 0
+    error_message = "async retries must be off"
+  }
+  assert {
+    condition     = aws_lambda_function.this.logging_config[0].log_group == "/montecarlo/sfdc-run-events"
+    error_message = "log group changed"
+  }
+  assert {
+    condition     = length(aws_s3_bucket.state) == 1 && length(aws_cloudwatch_log_group.this) == 1
+    error_message = "state bucket and log group must be created by default"
+  }
+  assert {
+    condition     = aws_lambda_function.this.environment[0].variables["JOB_REFRESH_SECONDS"] == "900"
+    error_message = "refresh interval default changed"
+  }
+  assert {
+    condition     = aws_lambda_function.this.environment[0].variables["EVENT_TYPES"] == "data_stream,data_graph,search_index"
+    error_message = "the deployment must read exactly the three documented channels"
+  }
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.push_stalled.threshold == 1800 && aws_cloudwatch_log_metric_filter.push_stalled.metric_transformation[0].value == "$.extra.summary.oldest_unpushed_age_s"
+    error_message = "push-stalled alarm must use the oldest unpushed age with a 30-minute default"
+  }
+  assert {
+    condition     = strcontains(aws_cloudwatch_log_metric_filter.push_stalled.pattern, "($.extra.lambda_function = \"mc-sfdc-run-events\")")
+    error_message = "push-stalled filter must count only this function's summary lines (shared log group)"
+  }
+  assert {
+    condition     = length(data.external.package) == 0
+    error_message = "a local package_path must not trigger a download"
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.agent_logs) == 0
+    error_message = "no agent role given: nothing may be granted"
+  }
+}
+
+run "agent_role_can_read_logs" {
+  command = plan
+
+  variables {
+    monte_carlo_agent_role_name = "example-agent-ExecutionRole-AbCdEf"
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.agent_logs[0].role == "example-agent-ExecutionRole-AbCdEf"
+    error_message = "the read policy must go on the agent role"
+  }
+  assert {
+    condition     = aws_iam_role_policy.agent_logs[0].name == "mc-sfdc-run-events-read-logs"
+    error_message = "the policy name must follow the function name"
+  }
+}
+
+run "agent_role_arn_is_refused" {
+  command = plan
+
+  variables {
+    monte_carlo_agent_role_name = "arn:aws:iam::111122223333:role/example-agent"
+  }
+
+  expect_failures = [var.monte_carlo_agent_role_name]
+}
+
+run "existing_bucket_paused_x86" {
+  command = plan
+
+  variables {
+    state_bucket_name = "example-bucket"
+    state_prefix      = "orgs/one/"
+    schedule_enabled  = false
+    architecture      = "x86_64"
+    create_log_group  = false
+  }
+
+  assert {
+    condition     = aws_lambda_function.this.environment[0].variables["STATE_S3_URI"] == "s3://example-bucket/orgs/one/"
+    error_message = "STATE_S3_URI must point at the given bucket and prefix"
+  }
+  assert {
+    condition     = length(aws_s3_bucket.state) == 0 && length(aws_cloudwatch_log_group.this) == 0
+    error_message = "nothing extra should be created"
+  }
+  assert {
+    condition     = aws_scheduler_schedule.this.state == "DISABLED"
+    error_message = "schedule_enabled = false must disable the schedule"
+  }
+  assert {
+    condition     = aws_lambda_function.this.architectures == tolist(["x86_64"])
+    error_message = "architecture not applied"
+  }
+}
+
+run "wrong_checksum_is_refused" {
+  command = plan
+
+  variables {
+    package_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+
+  expect_failures = [aws_lambda_function.this]
+}
+
+run "release_download" {
+  command = plan
+
+  variables {
+    package_path   = null
+    package_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+
+  override_data {
+    target = data.external.package[0]
+    values = { result = { path = "tests/empty.zip" } }
+  }
+
+  assert {
+    condition     = length(data.external.package) == 1
+    error_message = "without package_path the module must download"
+  }
+  assert {
+    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v0.2.0/sfdc-run-events-0.2.0-arm64.zip"
+    error_message = "default download URL must be the pinned release asset"
+  }
+}
+
+run "bucket_prefix_from_any_function_name" {
+  command = plan
+
+  variables {
+    function_name = "_Mc_Sfdc_Run_Events_For_A_Very_Long_Org_Name"
+  }
+
+  assert {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,36}$", aws_s3_bucket.state[0].bucket_prefix))
+    error_message = "bucket_prefix must be a valid S3 bucket name prefix"
+  }
+}

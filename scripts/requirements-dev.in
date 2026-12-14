@@ -1,0 +1,7 @@
+# Tools for tests, lint and generating the Pub/Sub API stubs. Runtime dependencies come from
+# ../requirements.txt; scripts/lock.sh compiles both into requirements-dev.lock.
+-r ../requirements.txt
+grpcio-tools
+pytest
+ruff
+pip

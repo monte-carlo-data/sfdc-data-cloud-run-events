@@ -1,0 +1,1165 @@
+"""End-to-end behaviour of one invocation against fake S3, Salesforce, Pub/Sub and Monte Carlo."""
+
+import base64
+import json
+import logging
+import time
+
+import pytest
+
+from app import handler as handler_module
+from app.config import TOPICS
+from app.handler import _iso
+from app.logs import JsonFormatter
+from tests.fakes import ORG_ID, World, rid_bytes
+
+T0 = (int(time.time()) - 3600) * 1000  # ms, recent: open runs older than 7 days are pruned
+DS_UUID, DS_ID = "fake-stream-uuid-1", "1dsFAKE00000000001"
+SI_NAME, SI_ID = "fake_search_index", "18lFAKE00000000001"
+DG_NAME, DG_ID = "fake_data_graph", "0g7FAKE00000000001"
+JOBS = {"data_stream": {DS_UUID: DS_ID}, "data_graph": {DG_NAME: DG_ID}, "search_index": {SI_NAME: SI_ID}}
+
+
+def seed(world: World, jobs: dict | None = None, index_age_s: float = 0, **checkpoint) -> None:
+    """A checkpoint positioned before every event, and a job index loaded ``index_age_s`` ago."""
+    zero = base64.b64encode(rid_bytes(0)).decode()
+    world.s3.put_json(
+        "checkpoint.json",
+        {
+            "version": 1,
+            "org_id": ORG_ID,
+            "replay_ids": {t: zero for t in TOPICS.values()},
+            "open_runs": {},
+            "held_events": [],
+            "paused_until": None,
+            **checkpoint,
+        },
+    )
+    loaded = _iso(time.time() - index_age_s)
+    world.s3.put_json(
+        "job_index.json",
+        {
+            "version": 1,
+            "org_id": ORG_ID,
+            "loaded_at": loaded,
+            "attempted_at": loaded,
+            "refreshed_at": dict.fromkeys(TOPICS, loaded),
+            "jobs": jobs if jobs is not None else JOBS,
+        },
+    )
+
+
+def ds_event(n: int, status: str = "SUCCESS", uuid: str = DS_UUID) -> dict:
+    return {
+        "DatastreamId": uuid,
+        "LastRunStatus": status,
+        "StartExecutionTime": T0 + n * 1000,
+        "EventCreationDate": T0 + n * 1000 + 500,
+        "StatusReason": "FAKE_REASON" if status == "FAILURE" else None,
+    }
+
+
+def replay_of(world: World, channel: str) -> int | None:
+    value = world.checkpoint()["replay_ids"].get(TOPICS[channel])
+    return int.from_bytes(base64.b64decode(value), "big") if value else None
+
+
+# --- the basic pass -------------------------------------------------------------------------------
+
+
+def test_events_become_runs_and_the_checkpoint_advances():
+    w = World(jobs=JOBS)
+    seed(w)
+    rid = w.org.publish("data_stream", ds_event(1, "FAILURE"))
+    summary = w.invoke()
+    assert summary["status"] == "ok"
+    assert summary["runs_pushed"] == 1
+    run = w.pusher.runs[0]
+    assert run["job_source_id"] == DS_ID
+    assert run["run_source_id"] == f"{DS_ID}:{T0 + 1000}"
+    assert run["status"] == "failed" and run["error"] == {"message": "FAKE_REASON"}
+    assert replay_of(w, "data_stream") == rid
+    assert w.closed == 1  # the gRPC channel is closed every invocation
+
+    # Next minute: nothing new, nothing pushed, only the token check (index is fresh).
+    w.invoke()
+    assert len(w.pusher.runs) == 1
+    assert w.sfdc.calls == ["token_check"]
+
+
+def test_without_checkpoint_reads_from_earliest_but_replays_no_history():
+    w = World(jobs=JOBS)
+    w.org.publish("data_stream", ds_event(1), created_ms=int((time.time() - 3600) * 1000))
+    w.invoke()
+    assert w.pusher.runs == []  # history before the first run only moves the position
+    assert {preset for _, _, preset in w.org.subscribes} == {1}  # EARLIEST, never LATEST (0)
+    assert w.checkpoint()["org_id"] == ORG_ID
+
+
+def test_resent_event_gives_the_same_run_source_id():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.invoke()
+    first = w.pusher.runs[0]["run_source_id"]
+    seed(w)  # rewind the checkpoint: Salesforce delivers the same event again
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [first, first]
+
+
+def test_crash_between_push_and_checkpoint_resends_without_duplicating_keys():
+    """A Search Index run opened in one invocation and closed in the next; the checkpoint save after
+    the closing push fails. The re-sent run must carry the same key, not a new one."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish(
+        "search_index",
+        {"ApiName": SI_NAME, "RuntimeStatus": "IN_PROGRESS", "IndexRefreshedOn": T0, "EventCreationDate": T0 + 10},
+    )
+    w.invoke()
+    opened = w.pusher.runs[-1]
+    assert opened["status"] == "in_progress" and opened["run_source_id"] == f"{SI_ID}:{T0}"
+
+    # The completion event carries a later IndexRefreshedOn; the run keeps the opening start.
+    w.org.publish(
+        "search_index",
+        {
+            "ApiName": SI_NAME,
+            "RuntimeStatus": "READY",
+            "IndexRefreshedOn": T0 + 90_000,
+            "EventCreationDate": T0 + 90_010,
+        },
+    )
+    w.s3.fail_put_keys.add("state/checkpoint.json")
+    summary = w.invoke()
+    assert summary["status"] == "incomplete"
+    closed = w.pusher.runs[-1]
+    assert closed["status"] == "success" and closed["run_source_id"] == opened["run_source_id"]
+
+    w.s3.fail_put_keys.clear()
+    w.invoke()
+    resent = w.pusher.runs[-1]
+    assert resent == closed
+    assert {r["run_source_id"] for r in w.pusher.runs} == {opened["run_source_id"]}
+    assert w.checkpoint()["open_runs"] == {}
+
+
+def _expire_push_backoff(w: World) -> None:
+    cp = w.checkpoint()
+    cp["push_retry_at"] = _iso(time.time() - 1)
+    w.s3.put_json("checkpoint.json", cp)
+
+
+def test_push_failure_does_not_advance_the_checkpoint_and_backs_off():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on = {1}
+    summary = w.invoke()
+    assert summary["status"] == "push_failed"
+    cp = w.checkpoint()
+    assert replay_of(w, "data_stream") == 0
+    assert cp["push_failures"] == 1
+    assert 50 < handler_module._ts(cp["push_retry_at"]) - time.time() <= 60
+
+    # During the backoff nothing is read again from Salesforce.
+    w.org.subscribes.clear()
+    assert w.invoke()["status"] == "push_backoff"
+    assert w.org.subscribes == [] and w.pusher.calls == 1
+
+    _expire_push_backoff(w)
+    w.invoke()
+    assert len(w.pusher.runs) == 1 and replay_of(w, "data_stream") == 1
+    assert w.checkpoint()["push_failures"] == 0 and w.checkpoint()["push_retry_at"] is None
+
+
+def test_push_backoff_doubles_and_is_capped():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on = set(range(1, 20))
+    delays = []
+    for _ in range(6):
+        w.invoke()
+        cp = w.checkpoint()
+        delays.append(round(handler_module._ts(cp["push_retry_at"]) - time.time(), -1))
+        _expire_push_backoff(w)
+    assert delays == [60, 120, 240, 480, 900, 900]
+    assert replay_of(w, "data_stream") == 0
+
+
+def test_invalid_batch_is_retried_on_the_backoff_and_never_skipped(caplog):
+    """400/413/422 stall pushing (nothing skipped) and say so loudly until the run or request is fixed."""
+    w = World(jobs=JOBS)
+    seed(w)
+    for i in range(4):
+        w.org.publish("data_stream", ds_event(i, "FAILURE" if i == 2 else "SUCCESS"))
+    w.pusher.reject_if = lambda run: run["status"] == "failed"
+    with caplog.at_level(logging.ERROR):
+        for n in range(1, 7):
+            summary = w.invoke()
+            assert summary["status"] == "push_failed" and summary["push_failures"] == n
+            assert summary["oldest_unpushed_age_s"] >= 3000  # the events are about an hour old
+            cp = w.checkpoint()
+            assert replay_of(w, "data_stream") == 0 and cp["push_failures"] == n
+            assert cp["oldest_unpushed_at"] == _iso(T0 / 1000 + 0.5)  # the first run's event time
+            _expire_push_backoff(w)
+    assert w.pusher.runs == []
+    stalls = [r for r in caplog.records if "rejected the batch as invalid" in r.getMessage()]
+    assert len(stalls) == 6 and all(r.levelname == "ERROR" for r in stalls)
+    r = stalls[-1]
+    assert (r.http_status, r.batch_size, r.first_run_source_id, r.last_run_source_id, r.push_failures) == (
+        422,
+        4,
+        f"{DS_ID}:{T0}",
+        f"{DS_ID}:{T0 + 3000}",
+        6,
+    )
+    assert r.response_excerpt == '{"error": "invalid run"}'
+
+    w.pusher.reject_if = None  # fixed on the Monte Carlo side
+    summary = w.invoke()
+    assert summary["status"] == "ok" and summary["push_failures"] == 0 and summary["oldest_unpushed_age_s"] is None
+    assert len(w.pusher.runs) == 4 and replay_of(w, "data_stream") == 4
+    assert w.checkpoint()["oldest_unpushed_at"] is None
+
+
+def test_oldest_unpushed_age_is_reported_while_waiting_out_the_backoff():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on = {1}
+    w.invoke()
+    summary = w.invoke()  # inside the backoff: nothing read or pushed
+    assert summary["status"] == "push_backoff" and summary["push_failures"] == 1
+    assert summary["oldest_unpushed_age_s"] >= 3000
+
+
+def test_push_backoff_counter_resets_after_a_clean_invocation():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on = {1, 2}
+    w.invoke()
+    _expire_push_backoff(w)
+    w.invoke()
+    assert w.checkpoint()["push_failures"] == 2
+    _expire_push_backoff(w)
+    w.invoke()  # pushes fine
+    _expire_push_backoff(w)
+    w.invoke()  # quiet
+    assert w.checkpoint()["push_failures"] == 0
+    w.org.publish("data_stream", ds_event(2))
+    w.pusher.fail_on = {w.pusher.calls + 1}
+    w.invoke()
+    retry_in = handler_module._ts(w.checkpoint()["push_retry_at"]) - time.time()
+    assert retry_in <= 60  # starts again at the first step
+
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.org.resource_exhausted.add(TOPICS["search_index"])
+    w.pusher.fail_on = {1}
+    w.invoke()
+    cp = w.checkpoint()
+    assert cp["push_retry_at"] and cp["paused_until"]
+    assert handler_module._ts(cp["paused_until"]) - time.time() > 890
+
+
+def test_push_429_is_counted_as_throttling(caplog):
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1}, 429
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        w.invoke()
+    counters = _summary_line(caplog)["counters"]
+    assert counters["throttled"] == {"mc_push_429": 1}
+
+
+def test_batches_of_100_with_a_checkpoint_after_each_accepted_batch():
+    w = World(jobs=JOBS)
+    seed(w)
+    rids = [w.org.publish("data_stream", ds_event(i)) for i in range(250)]
+    w.pusher.fail_on = {2}  # the second batch fails
+    w.invoke()
+    assert [len(b) for b in w.pusher.batches] == [100]
+    assert replay_of(w, "data_stream") == rids[99]  # covers exactly the first accepted batch
+
+    _expire_push_backoff(w)
+    w.invoke()
+    assert [len(b) for b in w.pusher.batches] == [100, 100, 50]
+    keys = [r["run_source_id"] for r in w.pusher.runs]
+    assert len(keys) == len(set(keys)) == 250
+    assert replay_of(w, "data_stream") == rids[-1]
+    checkpoint_puts = [k for k, _ in w.s3.puts if k.endswith("checkpoint.json")]
+    assert len(checkpoint_puts) == 4  # batch 1, the push backoff, batch 2, batch 3
+
+
+def test_read_budget_is_respected_with_an_endless_backlog():
+    w = World(jobs=JOBS, read_budget_seconds=1.0)
+    seed(w)
+    w.org.endless.add(TOPICS["data_stream"])
+    w.org.endless_event = ds_event(1)
+    started = time.monotonic()
+    summary = w.invoke()
+    elapsed = time.monotonic() - started
+    assert summary["read"] == "budget"
+    assert elapsed < 4.0
+    assert summary["runs_pushed"] > 0
+    assert replay_of(w, "data_stream") >= 10_000_000  # advanced to what was consumed and pushed
+
+
+def test_hard_deadline_from_the_lambda_context_is_respected():
+    w = World(jobs=JOBS, read_budget_seconds=30.0)
+    seed(w)
+    w.org.endless.add(TOPICS["data_stream"])
+    w.org.endless_event = ds_event(1)
+    started = time.monotonic()
+    w.invoke(remaining_seconds=18.0)  # 13 s usable, minus the push reserve
+    assert time.monotonic() - started < 13.0
+
+
+def test_too_little_time_skips_reading():
+    w = World(jobs=JOBS)
+    seed(w)
+    summary = w.invoke(remaining_seconds=8.0)
+    assert summary["read"] == "skipped_no_time"
+    assert w.org.subscribes == []
+
+
+# --- paused after RESOURCE_EXHAUSTED --------------------------------------------------------------
+
+
+def test_resource_exhausted_pauses_reading_for_the_backoff():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.resource_exhausted.add(TOPICS["search_index"])
+    summary = w.invoke()
+    assert summary["status"] == "paused"
+    paused_until = w.checkpoint()["paused_until"]
+    assert paused_until is not None
+    remaining = handler_module._ts(paused_until) - time.time()
+    assert 890 < remaining <= 900
+
+    w.org.subscribes.clear()
+    assert w.invoke()["status"] == "paused"
+    assert w.org.subscribes == []  # paused-until honoured: no subscription at all
+
+
+def test_reading_resumes_after_paused_until():
+    w = World(jobs=JOBS)
+    seed(w, paused_until=_iso(time.time() - 1))
+    w.org.publish("data_stream", ds_event(1))
+    assert w.invoke()["status"] == "ok"
+    assert len(w.pusher.runs) == 1
+    assert w.checkpoint()["paused_until"] is None
+
+
+# --- replay ids -----------------------------------------------------------------------------------
+
+
+def test_rejected_replay_id_resumes_from_earliest_and_logs_it(caplog):
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    with caplog.at_level(logging.ERROR):
+        w.invoke()
+    assert any("gap" in r.getMessage() for r in caplog.records)
+    presets = [(t, p) for t, _, p in w.org.subscribes if t == TOPICS["data_stream"]]
+    assert presets == [(TOPICS["data_stream"], 2), (TOPICS["data_stream"], 1)]  # CUSTOM, then EARLIEST
+    assert TOPICS["data_stream"] not in w.checkpoint()["replay_ids"]  # not reused next time
+
+
+def test_unauthenticated_stream_logs_in_again_once():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.sfdc.token()
+    w.org.unauthenticated_once.add(TOPICS["data_stream"])
+    w.invoke()
+    assert w.sfdc.logins == 2
+    assert len(w.pusher.runs) == 1
+    assert w.sfdc.counters.get("auth", "token_rejected_pubsub") == 1
+
+
+def test_access_token_is_reused_across_invocations():
+    w = World(jobs=JOBS)
+    seed(w)
+    for _ in range(3):
+        w.invoke()
+    assert w.sfdc.logins == 1
+
+
+# --- job index refresh ----------------------------------------------------------------------------
+
+
+def test_refresh_uses_exactly_the_three_list_queries_when_due():
+    w = World(jobs=JOBS)
+    seed(w, jobs={}, index_age_s=901)
+    summary = w.invoke()
+    assert summary["refresh"] == "refreshed"
+    assert w.sfdc.calls == ["soql_DataStream", "soql_DataGraph", "ssot_search_index"]
+    assert w.job_index()["jobs"] == JOBS
+    w.invoke()
+    assert w.sfdc.calls[3:] == ["token_check"]  # not due again for 15 minutes
+
+
+def test_refresh_interval_is_configurable():
+    w = World(jobs=JOBS, job_refresh_seconds=60)
+    seed(w, index_age_s=61)
+    assert w.invoke()["refresh"] == "refreshed"
+
+
+def test_refresh_is_skipped_on_limit_errors_and_keeps_the_previous_index(caplog):
+    w = World(jobs={"data_stream": {}, "data_graph": {}, "search_index": {}})
+    seed(w, index_age_s=1000)
+    w.sfdc.limit_error = True
+    w.org.publish("data_stream", ds_event(1))
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        summary = w.invoke()
+    assert summary["refresh"] == "skipped_limit"
+    assert w.sfdc.calls == ["soql_DataStream"]  # stopped at the first limit error
+    index = w.job_index()
+    assert index["jobs"] == JOBS and index["last_error"] == "limit"  # previous index kept
+    assert len(w.pusher.runs) == 1  # and still used
+    assert _summary_line(caplog)["counters"]["throttled"] == {"rest_request_limit": 1}
+
+    w.invoke()
+    assert [c for c in w.sfdc.calls if c != "token_check"] == ["soql_DataStream"]  # no retry until the next interval
+
+
+@pytest.mark.parametrize("limit", [True, False])
+def test_no_index_and_a_failed_refresh_waits_for_the_interval(limit):
+    w = World(jobs=JOBS)
+    if limit:
+        w.sfdc.limit_error = True
+    else:
+        w.sfdc.fail_types = {"data_graph"}
+    w.invoke()
+    calls = list(w.sfdc.calls)
+    w.invoke()
+    assert [c for c in w.sfdc.calls if c != "token_check"] == calls  # one refresh attempt per interval
+
+
+def test_one_failing_list_keeps_the_others():
+    w = World(jobs=JOBS)
+    w.sfdc.fail_types = {"data_graph"}
+    assert w.invoke()["refresh"] == "failed"
+    index = w.job_index()
+    assert index["jobs"]["data_stream"] == JOBS["data_stream"]
+    assert index["jobs"]["search_index"] == JOBS["search_index"]
+    assert "data_graph" not in index["jobs"]
+    assert index["loaded_at"] is None  # retried at the next interval
+
+
+def test_refresh_queries_only_enabled_event_types():
+    w = World(jobs=JOBS, event_types=["data_stream"])
+    seed(w, index_age_s=1000)
+    w.invoke()
+    assert w.sfdc.calls == ["soql_DataStream"]
+    assert {t for t, _, _ in w.org.subscribes} == {TOPICS["data_stream"]}
+
+
+def test_unknown_job_is_held_until_the_next_refresh_then_pushed():
+    w = World(jobs={"data_stream": {}, "data_graph": {}, "search_index": {}})
+    seed(w, jobs={"data_stream": {}, "data_graph": {}, "search_index": {}})
+    w.org.publish("data_stream", ds_event(1))
+    w.invoke()
+    assert w.pusher.runs == []
+    assert w.sfdc.calls == []  # no on-demand refresh
+    held = w.checkpoint()["held_events"]
+    assert len(held) == 1 and held[0]["channel"] == "data_stream"
+    assert isinstance(held[0]["event"]["EventCreationDate"], int)  # JSON-safe
+
+    # The job appears in Salesforce; the next scheduled refresh picks it up and releases the event.
+    w.sfdc.jobs = JOBS
+    index = w.job_index()
+    index["loaded_at"] = index["attempted_at"] = _iso(time.time() - 1000)
+    index["refreshed_at"] = dict.fromkeys(TOPICS, _iso(time.time() - 1000))
+    w.s3.put_json("job_index.json", index)
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+    assert w.checkpoint()["held_events"] == []
+
+
+def test_held_events_wait_only_for_their_own_job_type():
+    """A job list that keeps failing (here Data Graphs) must not hold back Data Stream events."""
+    w = World(jobs=JOBS)
+    held_at = int((time.time() - 2000) * 1000)
+    seed(
+        w,
+        jobs={"data_stream": {}, "data_graph": {}, "search_index": {}},
+        index_age_s=1000,
+        held_events=[{"channel": "data_stream", "held_at_ms": held_at, "event": ds_event(1)}],
+    )
+    w.sfdc.fail_types = {"data_graph"}
+    w.invoke()
+    assert [r["job_source_id"] for r in w.pusher.runs] == [DS_ID]
+    assert w.checkpoint()["held_events"] == []
+
+
+def test_old_and_disabled_held_events_are_dropped():
+    w = World(jobs=JOBS, event_types=["data_stream", "search_index"])
+    old = int((time.time() - 2 * 24 * 3600) * 1000)
+    recent = int(time.time() * 1000)
+    seed(
+        w,
+        jobs={"data_stream": {}, "data_graph": {}, "search_index": {}},
+        index_age_s=60,  # refreshed before the recent events were held
+        held_events=[
+            {"channel": "data_stream", "held_at_ms": old, "event": ds_event(1)},
+            {"channel": "data_graph", "held_at_ms": recent, "event": ds_event(2)},
+            {"channel": "data_stream", "held_at_ms": recent, "event": ds_event(3)},
+        ],
+    )
+    w.invoke()
+    assert [h["event"]["StartExecutionTime"] for h in w.checkpoint()["held_events"]] == [T0 + 3000]
+
+
+def test_held_event_dropped_if_job_still_unknown_after_refresh():
+    empty = {"data_stream": {}, "data_graph": {}, "search_index": {}}
+    w = World(jobs=empty)
+    seed(w, jobs=empty, held_events=[{"channel": "data_stream", "held_at_ms": 1, "event": ds_event(1)}])
+    w.invoke()
+    assert w.checkpoint()["held_events"] == []
+    assert w.pusher.runs == []
+
+
+def test_held_events_are_bounded(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_HELD_EVENTS", 2)
+    empty = {"data_stream": {}, "data_graph": {}, "search_index": {}}
+    w = World(jobs=empty)
+    seed(w, jobs=empty)
+    for i in range(5):
+        w.org.publish("data_stream", ds_event(i))
+    w.invoke()
+    assert len(w.checkpoint()["held_events"]) == 2
+
+
+# --- Data Graphs ----------------------------------------------------------------------------------
+
+
+def test_data_graph_runs_come_only_from_tagged_transform_events():
+    w = World(jobs=JOBS)
+    seed(w)
+    tags = json.dumps({"cdp.owner": "DATA_GRAPH", "cdp.dg.name": DG_NAME})
+    w.org.publish(
+        "data_graph",
+        {
+            "DataTransformDevName": "some_batch_transform",
+            "LastRunStatus": "SUCCESS",
+            "Tags": "null",
+            "EventCreationDate": T0,
+        },
+    )
+    w.org.publish(
+        "data_graph",
+        {
+            "DataTransformDevName": "Dg_fake",
+            "LastRunStatus": "IN_PROGRESS",
+            "LastRunTime": T0,
+            "Tags": tags,
+            "EventCreationDate": T0 + 5,
+        },
+    )
+    w.org.publish(
+        "data_graph",
+        {
+            "DataTransformDevName": "Dg_fake",
+            "LastRunStatus": "FAILURE",
+            "LastRunTime": T0 + 60_000,
+            "ErrorCode": "FAKE_ERROR",
+            "Tags": tags,
+            "EventCreationDate": T0 + 60_005,
+        },
+    )
+    w.invoke()
+    assert [(r["job_source_id"], r["run_source_id"], r["status"]) for r in w.pusher.runs] == [
+        (DG_ID, f"{DG_ID}:{T0}", "in_progress"),
+        (DG_ID, f"{DG_ID}:{T0}", "failed"),
+    ]
+
+
+# --- misc -----------------------------------------------------------------------------------------
+
+
+def test_checkpoint_of_another_org_is_ignored():
+    w = World(jobs=JOBS)
+    seed(w)
+    cp = w.checkpoint()
+    cp["org_id"] = "00DOTHERFAKEORG01"
+    w.s3.put_json("checkpoint.json", cp)
+    w.org.publish("data_stream", ds_event(1), created_ms=int((time.time() - 3600) * 1000))
+    w.invoke()
+    assert w.pusher.runs == []
+    assert w.checkpoint()["org_id"] == ORG_ID
+
+
+def test_storage_errors_other_than_missing_stop_the_invocation():
+    w = World(jobs=JOBS)
+    w.s3.get_error = "AccessDenied"
+    with pytest.raises(Exception, match="AccessDenied"):
+        w.invoke()
+    assert w.org.subscribes == []
+
+
+def test_no_checkpoint_write_when_nothing_changed():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    w.s3.puts.clear()
+    w.invoke()
+    assert w.s3.puts == []
+
+
+def test_one_summary_line_with_counters(caplog):
+    w = World(jobs=JOBS)
+    seed(w, index_age_s=1000)
+    w.org.publish("data_stream", ds_event(1))
+    w.org.publish(
+        "data_graph", {"DataTransformDevName": "x", "LastRunStatus": "SUCCESS", "Tags": "null", "EventCreationDate": T0}
+    )
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        w.invoke()
+    line = _summary_line(caplog)
+    c = line["counters"]
+    assert c["rest_calls"] == {"soql_DataStream": 1, "soql_DataGraph": 1, "ssot_search_index": 1, "mc_push": 1}
+    assert c["events"] == {"data_stream": 1, "data_graph": 1, "not_a_run": 1}
+    assert c["runs"] == {"built": 1, "pushed": 1}
+    assert c["grpc_calls"]["subscribe"] == 3
+    assert c["logins"] == 1
+    assert line["summary"]["status"] == "ok"
+
+
+def test_summary_line_names_its_lambda_function(caplog, monkeypatch):
+    # Several collectors can share one log group: each stack's metric filter matches its own name.
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "mc-sfdc-run-events-org2")
+    w = World(jobs=JOBS)
+    seed(w)
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        w.invoke()
+    lines = [r for r in caplog.records if r.getMessage() == "invocation summary"]
+    assert lines[0].lambda_function == "mc-sfdc-run-events-org2"
+    assert json.loads(JsonFormatter().format(lines[0]))["extra"]["lambda_function"] == "mc-sfdc-run-events-org2"
+
+
+def test_summary_line_without_a_lambda_function_name(caplog, monkeypatch):
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    w = World(jobs=JOBS)
+    seed(w)
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        assert w.invoke()["status"] == "ok"
+    lines = [r for r in caplog.records if r.getMessage() == "invocation summary"]
+    assert lines[0].lambda_function is None
+
+
+def test_lambda_handler_entry_point(monkeypatch):
+    w = World(jobs=JOBS)
+    seed(w)
+    monkeypatch.setattr(handler_module, "_deps", w.deps)
+    monkeypatch.setattr(handler_module, "_LOGGING_CONFIGURED", True)
+
+    class Ctx:
+        def get_remaining_time_in_millis(self):
+            return 50_000
+
+    assert handler_module.handler({}, Ctx())["status"] == "ok"
+
+
+def _summary_line(caplog) -> dict:
+    lines = [r for r in caplog.records if r.getMessage() == "invocation summary"]
+    assert len(lines) == 1
+    return {"summary": lines[0].summary, "counters": lines[0].counters}
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 502, 503])
+def test_other_push_errors_are_logged_as_plain_push_failures(status, caplog):
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1}, status
+    with caplog.at_level(logging.ERROR):
+        summary = w.invoke()
+    assert summary["status"] == "push_failed"
+    assert w.pusher.calls == 1
+    assert not [r for r in caplog.records if "rejected the batch as invalid" in r.getMessage()]
+    assert replay_of(w, "data_stream") == 0 and w.checkpoint()["push_failures"] == 1
+
+
+def test_undecodable_event_is_skipped_not_a_stall():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.events[TOPICS["data_stream"]].append((1, b"\xff\xff\xff"))  # not valid Avro
+    w.org._next = 2
+    rid = w.org.publish("data_stream", ds_event(1))
+    w.invoke()
+    assert len(w.pusher.runs) == 1
+    assert replay_of(w, "data_stream") == rid
+
+
+def test_rejected_ingestion_key_is_reloaded_next_invocation(monkeypatch):
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1}, 401
+    builds = []
+
+    def deps():
+        builds.append(1)
+        return w.deps()
+
+    monkeypatch.setattr(handler_module, "_deps", deps)
+    monkeypatch.setattr(handler_module, "_LOGGING_CONFIGURED", True)
+    handler_module._CACHE["deps"] = "sentinel"
+    assert handler_module.handler({}, None)["status"] == "push_failed"
+    assert "deps" not in handler_module._CACHE
+
+
+def test_stall_signals_survive_a_pass_that_did_not_re_read_the_failed_runs():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1, 2}, 503
+    w.invoke()
+    _expire_push_backoff(w)
+    w.invoke()
+    _expire_push_backoff(w)
+    w.org.unavailable.add(TOPICS["data_stream"])  # the failed run is not read this time
+    summary = w.invoke()
+    assert summary["status"] == "read_error"
+    assert summary["push_failures"] == 2 and summary["oldest_unpushed_age_s"] >= 3000
+    cp = w.checkpoint()
+    assert cp["push_failures"] == 2 and cp["oldest_unpushed_at"] is not None and replay_of(w, "data_stream") == 0
+
+    w.org.unavailable.clear()
+    _expire_push_backoff(w)
+    summary = w.invoke()
+    assert summary["status"] == "ok" and summary["push_failures"] == 0 and summary["oldest_unpushed_age_s"] is None
+
+
+def test_released_held_event_is_kept_while_pushes_fail_past_the_hold_limit():
+    """The 24 h limit is for jobs that never appear, not for runs waiting on Monte Carlo."""
+    w = World(jobs=JOBS)
+    held_at = int((time.time() - 2 * 24 * 3600) * 1000)
+    seed(w, index_age_s=60, held_events=[{"channel": "data_stream", "held_at_ms": held_at, "event": ds_event(1)}])
+    w.s3.put_json(
+        "job_index.json", {**w.s3.json("job_index.json"), "refreshed_at": dict.fromkeys(TOPICS, _iso(time.time()))}
+    )
+    w.pusher.fail_on, w.pusher.status = {1}, 503
+    assert w.invoke()["status"] == "push_failed"
+    assert len(w.checkpoint()["held_events"]) == 1
+    _expire_push_backoff(w)
+    summary = w.invoke()
+    assert summary["status"] == "ok" and len(w.pusher.runs) == 1
+    assert w.checkpoint()["held_events"] == []
+
+
+def test_push_failure_is_not_hidden_by_a_resource_exhausted_pause(monkeypatch):
+    monkeypatch.setattr(handler_module, "BATCH_LIMIT", 1)  # the push fails mid-read
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.org.resource_exhausted.add(TOPICS["search_index"])
+    w.pusher.fail_on = {1}
+    summary = w.invoke()
+    assert summary["status"] == "push_failed" and summary["paused_until"] is not None
+
+
+# --- when the stall signals clear -------------------------------------------------------------------
+
+DS_TOPIC = TOPICS["data_stream"]
+ZERO = base64.b64encode(rid_bytes(0)).decode()
+
+
+def _fail_one_push(w: World) -> None:
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {w.pusher.calls + 1}, 503
+    assert w.invoke()["status"] == "push_failed"
+    cp = w.checkpoint()
+    assert cp["push_failures"] == 1 and cp["stalled_topics"] == {DS_TOPIC: ZERO}
+    _expire_push_backoff(w)
+
+
+def _assert_stalled(w: World, summary: dict) -> None:
+    assert summary["push_failures"] == 1 and summary["oldest_unpushed_age_s"] >= 3000
+    cp = w.checkpoint()
+    assert cp["push_failures"] == 1 and cp["oldest_unpushed_at"] is not None
+    assert cp["stalled_topics"] == {DS_TOPIC: ZERO}
+
+
+def _assert_cleared(w: World, summary: dict) -> None:
+    assert summary["push_failures"] == 0 and summary["oldest_unpushed_age_s"] is None
+    cp = w.checkpoint()
+    assert cp["push_failures"] == 0 and cp["push_retry_at"] is None and cp["oldest_unpushed_at"] is None
+    assert cp["stalled_topics"] == {}
+
+
+def test_stall_clears_when_a_push_is_accepted():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    summary = w.invoke()
+    assert summary["status"] == "ok" and len(w.pusher.runs) == 1
+    _assert_cleared(w, summary)
+
+
+def test_stall_clears_when_any_push_is_accepted():
+    """An accepted push clears the signals even if the stalled channel was not re-read in this pass."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.org.first_delay[DS_TOPIC] = 1.0
+    w.cfg.first_event_wait_seconds = 0.3
+    w.org.publish(
+        "search_index",
+        {"ApiName": SI_NAME, "RuntimeStatus": "READY", "IndexRefreshedOn": T0, "EventCreationDate": T0 + 10},
+    )
+    summary = w.invoke()
+    assert summary["status"] == "ok" and [r["run_source_id"].split(":")[0] for r in w.pusher.runs] == [SI_ID]
+    assert replay_of(w, "data_stream") == 0
+    _assert_cleared(w, summary)
+
+
+def test_stall_clears_when_the_replay_id_is_reset():
+    """The failed run's replay id expired and the run aged out of retention: it cannot come back."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.org.events[DS_TOPIC] = []  # past the retention window
+    summary = w.invoke()
+    assert summary["status"] == "ok" and w.pusher.runs == []
+    _assert_cleared(w, summary)
+
+
+def test_stall_clears_when_the_committed_position_moves_past_the_failed_run():
+    """Its job was deleted: the re-read event is held, so the position moves without a push."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.s3.put_json("job_index.json", {**w.s3.json("job_index.json"), "jobs": {**JOBS, "data_stream": {}}})
+    summary = w.invoke()
+    assert w.pusher.runs == [] and len(w.checkpoint()["held_events"]) == 1
+    assert replay_of(w, "data_stream") == 1
+    _assert_cleared(w, summary)
+
+
+def test_stall_clears_when_the_event_type_is_disabled():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.cfg.event_types = ["data_graph", "search_index"]
+    summary = w.invoke()
+    assert w.pusher.runs == []
+    _assert_cleared(w, summary)
+
+
+def test_stall_clears_for_a_channel_with_no_committed_position():
+    """Without a saved replay id the stall is taken as gone (approximate: the channel re-reads from EARLIEST)."""
+    w = World(jobs=JOBS)
+    seed(w)
+    cp = w.checkpoint()
+    del cp["replay_ids"][DS_TOPIC]
+    cp.update(
+        push_failures=1,
+        push_retry_at=_iso(time.time() - 1),
+        oldest_unpushed_at=_iso(T0 / 1000),
+        stalled_topics={DS_TOPIC: None},
+    )
+    w.s3.put_json("checkpoint.json", cp)
+    summary = w.invoke()
+    assert summary["status"] == "ok"
+    assert summary["push_failures"] == 0 and summary["oldest_unpushed_age_s"] is None
+    assert w.checkpoint()["stalled_topics"] == {}
+
+
+def test_stall_kept_when_the_stream_is_slower_than_the_read_budget():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.cfg.read_budget_seconds = 0.5
+    w.cfg.first_event_wait_seconds = 5.0  # the budget ends first
+    w.org.first_delay[DS_TOPIC] = 1.5
+    summary = w.invoke()
+    assert summary["read"] == "budget" and w.pusher.calls == 1
+    _assert_stalled(w, summary)
+
+
+def test_stall_kept_when_the_first_delivery_is_slower_than_the_first_event_wait():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.cfg.first_event_wait_seconds = 0.3
+    w.org.first_delay[DS_TOPIC] = 1.0
+    summary = w.invoke()
+    assert summary["read"] == "drained" and w.pusher.calls == 1
+    _assert_stalled(w, summary)
+
+
+def test_stall_kept_while_reading_is_paused():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    cp = w.checkpoint()
+    cp["paused_until"] = _iso(time.time() + 600)
+    w.s3.put_json("checkpoint.json", cp)
+    summary = w.invoke()
+    assert summary["status"] == "paused"
+    _assert_stalled(w, summary)
+
+
+def test_stall_kept_when_the_stalled_channel_hits_resource_exhausted():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.org.resource_exhausted.add(DS_TOPIC)
+    summary = w.invoke()
+    assert summary["status"] == "paused"
+    _assert_stalled(w, summary)
+
+
+def test_stall_kept_when_the_stalled_channel_errors():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.org.unavailable.add(DS_TOPIC)
+    summary = w.invoke()
+    assert summary["status"] == "read_error"
+    _assert_stalled(w, summary)
+
+
+def test_stall_kept_when_the_failed_run_is_re_read_but_not_pushed(monkeypatch):
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    monkeypatch.setattr(handler_module, "MIN_PUSH_SECONDS", 10_000.0)  # no time left to push
+    summary = w.invoke()
+    assert summary["read"] == "drained" and summary["status"] == "incomplete"
+    _assert_stalled(w, summary)
+
+
+def test_stall_kept_when_another_channel_moves_but_the_stalled_one_does_not():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.org.first_delay[DS_TOPIC] = 1.0
+    w.cfg.first_event_wait_seconds = 0.3
+    w.org.publish(  # not a run, but moves the transform channel's position
+        "data_graph", {"DataTransformDevName": "x", "LastRunStatus": "SUCCESS", "Tags": "null", "EventCreationDate": T0}
+    )
+    summary = w.invoke()
+    assert summary["status"] == "ok" and w.pusher.calls == 1
+    assert w.checkpoint()["replay_ids"][TOPICS["data_graph"]] != ZERO
+    _assert_stalled(w, summary)
+
+
+# --- channels with no saved position -----------------------------------------------------------------
+
+
+def _no_position(w: World, topic: str = DS_TOPIC) -> None:
+    cp = w.checkpoint()
+    del cp["replay_ids"][topic]
+    w.s3.put_json("checkpoint.json", cp)
+
+
+def test_events_published_between_invocations_on_a_channel_with_no_position_are_not_lost():
+    w = World(jobs=JOBS)
+    seed(w)
+    _no_position(w)
+    assert w.invoke()["status"] == "ok"  # nothing published yet: still no position
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"]
+    rid = w.org.publish("data_stream", ds_event(1))  # while no invocation is reading
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+    assert replay_of(w, "data_stream") == rid
+
+
+def test_first_run_does_not_replay_history_as_runs():
+    """Events retained from before the collector first ran move the position but build no runs."""
+    w = World(jobs=JOBS)
+    w.org.publish("data_stream", ds_event(1), created_ms=int((time.time() - 2 * 3600) * 1000))
+    old = w.org.publish("data_stream", ds_event(2), created_ms=int((time.time() - 3600) * 1000))
+    summary = w.invoke()  # no checkpoint at all: first install
+    assert summary["status"] == "ok" and w.pusher.runs == []
+    assert replay_of(w, "data_stream") == old
+    new = w.org.publish("data_stream", ds_event(3))
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 3000}"]
+    assert replay_of(w, "data_stream") == new
+
+
+def test_anchor_survives_a_failed_push():
+    w = World(jobs=JOBS)
+    seed(w)
+    _no_position(w)
+    w.invoke()
+    anchor = w.checkpoint()["anchors"][DS_TOPIC]
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1}, 503
+    assert w.invoke()["status"] == "push_failed"
+    assert w.checkpoint()["anchors"][DS_TOPIC] == anchor and DS_TOPIC not in w.checkpoint()["replay_ids"]
+    _expire_push_backoff(w)
+    w.invoke()
+    assert len(w.pusher.runs) == 1 and w.checkpoint()["anchors"] == {}
+
+
+def test_reset_replay_id_reads_everything_retained_and_keeps_reading_from_earliest():
+    """After an expired replay id, retained events are all newer than it: none is skipped, none lost later."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    first = w.org.publish("data_stream", ds_event(1), created_ms=int((time.time() - 3600) * 1000))
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+    assert replay_of(w, "data_stream") == first
+
+
+def test_reset_replay_id_with_nothing_retained_loses_nothing_published_later():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.invoke()
+    cp = w.checkpoint()
+    assert DS_TOPIC not in cp["replay_ids"] and cp["anchors"][DS_TOPIC] == 0
+    # Published after the reset, but its CreatedDate is older than any first-run anchor would be.
+    w.org.publish("data_stream", ds_event(1), created_ms=int((time.time() - 600) * 1000))
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+
+
+def test_anchor_set_during_a_push_backoff_is_saved():
+    """An old checkpoint without anchors, waiting out a backoff: the anchor must not move forward."""
+    w = World(jobs=JOBS)
+    seed(
+        w,
+        push_failures=1,
+        push_retry_at=_iso(time.time() + 60),
+        oldest_unpushed_at=_iso(T0 / 1000),
+        stalled_topics={TOPICS["search_index"]: ZERO},
+    )
+    _no_position(w)
+    assert w.invoke()["status"] == "push_backoff"
+    anchor = w.checkpoint()["anchors"][DS_TOPIC]
+    assert w.checkpoint()["push_failures"] == 1
+    assert w.invoke()["status"] == "push_backoff"
+    assert w.checkpoint()["anchors"][DS_TOPIC] == anchor
+
+
+def test_unknown_status_is_logged_counted_and_kept_in_progress(caplog):
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("search_index", {"ApiName": SI_NAME, "RuntimeStatus": "SOMETHING_NEW", "EventCreationDate": T0})
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress"]
+    warning = [r for r in caplog.records if r.getMessage().startswith("unknown run status")]
+    assert len(warning) == 1 and warning[0].levelno == logging.WARNING
+    assert warning[0].status == "SOMETHING_NEW" and warning[0].job_type == "search_index"
+    assert _summary_line(caplog)["counters"]["errors"] == {"unknown_status": 1}
+
+
+def test_a_silently_dead_token_is_replaced_before_reading():
+    """Salesforce stops honouring the cached token: Subscribe returns nothing and raises nothing."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    w.org.dead_tokens.add(w.sfdc.token()["access_token"])
+    w.org.publish("data_stream", ds_event(1))
+    summary = w.invoke()
+    assert summary["status"] == "ok" and len(w.pusher.runs) == 1
+    assert w.sfdc.logins == 2
+    assert w.sfdc.counters.get("auth", "token_rejected_rest") == 1
+
+
+def test_the_token_is_checked_once_per_invocation_unless_it_already_worked():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()  # logged in during this invocation
+    assert w.sfdc.calls.count("token_check") == 0
+    w.invoke()
+    w.invoke()
+    assert w.sfdc.calls.count("token_check") == 2
+    seed(w, index_age_s=1000)  # a job refresh: its REST calls prove the token
+    w.invoke()
+    assert w.sfdc.calls.count("token_check") == 2
+
+
+def test_a_failing_token_check_never_aborts_the_invocation(caplog):
+    import http.client
+
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+
+    def broken(deadline=None):
+        raise http.client.IncompleteRead(b"")
+
+    w.sfdc.check_token = broken
+    w.org.publish("data_stream", ds_event(1))
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        summary = w.invoke()
+    assert summary["status"] == "ok" and len(w.pusher.runs) == 1
+    assert _summary_line(caplog)["counters"]["errors"] == {"token_check": 1}
+
+
+def test_a_rate_limited_token_check_counts_as_throttled_and_is_bounded(caplog):
+    from app.sfdc import SalesforceLimitError
+
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    seen = []
+
+    def limited(deadline=None):
+        seen.append(deadline - time.monotonic())
+        raise SalesforceLimitError("token_check: HTTP 403 REQUEST_LIMIT_EXCEEDED")
+
+    w.sfdc.check_token = limited
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        assert w.invoke()["status"] == "ok"
+    counters = _summary_line(caplog)["counters"]
+    assert counters["throttled"] == {"rest_request_limit": 1} and counters["errors"] == {}
+    assert 0 < seen[0] <= handler_module.TOKEN_CHECK_BUDGET_SECONDS
+
+
+def test_an_event_that_cannot_become_a_run_is_skipped_not_a_stall(caplog):
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", {"DatastreamId": DS_UUID, "LastRunStatus": "SUCCESS"})  # no times at all
+    good = w.org.publish("data_stream", ds_event(2))
+    with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
+        summary = w.invoke()
+    assert summary["status"] == "ok"
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 2000}"]
+    assert replay_of(w, "data_stream") == good
+    assert _summary_line(caplog)["counters"]["errors"] == {"event_processing": 1}
+    record = next(r for r in caplog.records if r.getMessage().startswith("could not build runs"))
+    assert record.channel == "data_stream" and record.error == "ValueError" and record.replay_id
+    assert "DatastreamId" not in json.dumps({k: str(v) for k, v in vars(record).items()})
+
+
+def test_a_failed_login_in_the_token_check_reaches_the_handler():
+    from app.sfdc import SalesforceAuthError
+
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+
+    def refused(deadline=None):
+        raise SalesforceAuthError("token request failed: HTTP 400 invalid_grant")
+
+    w.sfdc.check_token = refused
+    with pytest.raises(SalesforceAuthError):
+        w.invoke()
+
+
+def test_a_held_event_that_cannot_become_a_run_is_dropped_not_a_stall():
+    w = World(jobs=JOBS)
+    seed(w, index_age_s=1000)
+    cp = w.checkpoint()
+    bad = {"DatastreamId": DS_UUID, "LastRunStatus": "SUCCESS", "EventCreationDate": None}
+    cp["held_events"] = [{"channel": "data_stream", "held_at_ms": int((time.time() - 3600) * 1000), "event": bad}]
+    w.s3.put_json("checkpoint.json", cp)
+    assert w.invoke()["status"] == "ok"
+    assert w.pusher.runs == [] and w.checkpoint()["held_events"] == []

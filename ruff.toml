@@ -1,0 +1,11 @@
+target-version = "py312"
+line-length = 120
+extend-exclude = ["gen"]
+
+[lint]
+# pyflakes and the pycodestyle errors that are never a matter of style.
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# Tests set environment variables before importing the module under test.
+"tests/*" = ["E402"]

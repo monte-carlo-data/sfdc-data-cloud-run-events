@@ -1,0 +1,729 @@
+"""Lambda entry point: one short collection pass per invocation (EventBridge Scheduler, every minute).
+
+Each invocation:
+
+1. loads ``checkpoint.json`` and ``job_index.json`` from the state prefix;
+2. refreshes the job index if it is older than ``JOB_REFRESH_SECONDS`` (3 list queries; skipped,
+   keeping the previous index, on ``REQUEST_LIMIT_EXCEEDED`` / HTTP 429 or when time is short);
+3. retries events held for unknown jobs once the index has been refreshed since they arrived;
+4. reads each channel from its saved replay id until it is quiet or the read budget is spent
+   (not at all while paused after ``RESOURCE_EXHAUSTED``);
+5. builds runs, pushes them in batches of 100 and saves the checkpoint after each accepted batch;
+6. logs one ``invocation summary`` line with counters and returns a small summary.
+
+Correctness rests on one rule: the checkpoint is only written when every run built from the events
+it covers has been accepted by Monte Carlo, and it holds the run state (open runs, held events) as of
+exactly those events. A failed push, a timeout or a crash leaves the previous checkpoint, so the next
+invocation reads the same events again and rebuilds the same runs with the same ``run_source_id``.
+"""
+
+import base64
+import datetime as dt
+import json
+import logging
+import os
+import queue
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from .config import Config
+from .counters import Counters
+from .jobs import SKIP, fetch_jobs, resolve
+from .logs import configure as configure_logging
+from .pusher import BATCH_LIMIT, Pusher, PushError
+from .runs import RunBuilder, is_known_status, raw_status, to_ms
+from .secrets_source import load_secret
+from .sfdc import BudgetExceeded, SalesforceAuthError, SalesforceClient, SalesforceLimitError
+from .state import CHECKPOINT, JOB_INDEX, StateStore
+
+log = logging.getLogger("sfdc_run_events")
+
+STATE_VERSION = 1
+MAX_HELD_EVENTS = 1000
+# Held events older than this are dropped (their job list never refreshed, e.g. it keeps failing).
+HELD_MAX_AGE_MS = 24 * 3600 * 1000
+# A channel with no saved position is read from EARLIEST; events created before its anchor (the first
+# invocation that read it, minus this margin for clock skew) only move the position and build no runs.
+ANCHOR_MARGIN_MS = 60 * 1000
+DEFAULT_TIMEOUT_SECONDS = 50.0  # when there is no Lambda context (local runs)
+SAFETY_SECONDS = 5.0  # finish this long before the Lambda timeout
+PUSH_RESERVE_SECONDS = 10.0  # stop reading this long before the hard deadline to push and save
+TOKEN_CHECK_BUDGET_SECONDS = 5.0  # a slow Salesforce must not eat the read budget
+REFRESH_BUDGET_SECONDS = 25.0  # leaves the read budget and push reserve inside the 50 s timeout
+MIN_PUSH_SECONDS = 2.0
+PUSH_TIMEOUT_SECONDS = 15.0
+# After a failed push, wait before reading again (doubling, capped) instead of re-reading the same
+# backlog from Salesforce every minute.
+PUSH_BACKOFF_SECONDS = 60.0
+PUSH_BACKOFF_MAX_SECONDS = 900.0
+# Statuses meaning "Monte Carlo considers the batch invalid". Retried like any other failure (nothing
+# is skipped), but logged at ERROR with what is needed to find the run: pushing stalls until it is fixed.
+INVALID_PUSH_STATUSES = (400, 413, 422)
+
+
+@dataclass
+class Deps:
+    cfg: Config
+    sfdc: SalesforceClient
+    pusher: Pusher
+    store: StateStore
+    # Returns (Pub/Sub stub, close function); replaced by a fake in tests.
+    pubsub_factory: Callable[[], tuple[object, Callable[[], None]]]
+
+
+def _default_pubsub_factory():
+    from .pubsub import new_channel, new_stub
+
+    channel = new_channel()
+    return new_stub(channel), channel.close
+
+
+# Kept across warm invocations: configuration, secrets, the Salesforce access token.
+_CACHE: dict[str, Deps] = {}
+_LOGGING_CONFIGURED = False
+
+
+def _deps() -> Deps:
+    if "deps" not in _CACHE:
+        cfg = Config.from_env()
+        sfdc = SalesforceClient(
+            load_secret(cfg.sfdc_secret_arn, cfg.sfdc_secret_file, cfg.aws_region), cfg.jwt_audience
+        )
+        mc_secret = None if cfg.dry_run else load_secret(cfg.mc_secret_arn, cfg.mc_secret_file, cfg.aws_region)
+        pusher = Pusher(cfg.dry_run, cfg.mc_container_uuid, cfg.mc_ingest_endpoint, mc_secret)
+        store = StateStore(cfg.state_s3_uri, cfg.state_dir, cfg.aws_region)
+        _CACHE["deps"] = Deps(cfg, sfdc, pusher, store, _default_pubsub_factory)
+    return _CACHE["deps"]
+
+
+def handler(event, context) -> dict:
+    global _LOGGING_CONFIGURED
+    if not _LOGGING_CONFIGURED:
+        configure_logging()
+        _LOGGING_CONFIGURED = True
+    remaining = context.get_remaining_time_in_millis() / 1000 if context is not None else None
+    try:
+        summary = run_once(_deps(), remaining)
+    except SalesforceAuthError:
+        # Reload the secrets on the next invocation, in case they were rotated.
+        _CACHE.clear()
+        raise
+    if summary.get("push_auth_failed"):
+        # The ingestion key was rejected (rotated or revoked): read the secret again next time.
+        _CACHE.clear()
+    return summary
+
+
+def run_once(deps: Deps, remaining_seconds: float | None = None) -> dict:
+    started = time.monotonic()
+    budget = remaining_seconds if remaining_seconds is not None else DEFAULT_TIMEOUT_SECONDS
+    hard_deadline = started + max(budget - SAFETY_SECONDS, 1.0)
+    counters = Counters()
+    deps.sfdc.counters = counters
+    inv = _Invocation(deps, counters, hard_deadline)
+    try:
+        inv.run()
+    except Exception:
+        inv.summary["status"] = "error"
+        log.exception("invocation failed")
+        raise
+    finally:
+        inv.summary["duration_s"] = round(time.monotonic() - started, 3)
+        log.info(
+            "invocation summary",
+            extra={
+                "summary": inv.summary,
+                "counters": counters.as_dict(),
+                # Lets each stack's metric filters match only its own function on a shared log group.
+                "lambda_function": os.environ.get("AWS_LAMBDA_FUNCTION_NAME"),
+            },
+        )
+    return inv.summary
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return dt.datetime.fromtimestamp(ts, dt.UTC).isoformat().replace("+00:00", "Z")
+
+
+def _ts(value) -> float | None:
+    if not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(str(value)).timestamp()
+    except ValueError:
+        return None
+
+
+def _copy(state: dict) -> dict:
+    """Deep copy through JSON, so later in-place changes to the run state are compared, not shared."""
+    return json.loads(json.dumps(state, default=str))
+
+
+def jsonable(value):
+    """Event values as JSON-safe values (datetimes as epoch ms), so held events survive a save."""
+    if isinstance(value, dt.datetime):
+        return int(value.timestamp() * 1000)
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode()
+    if isinstance(value, dict):
+        return {k: jsonable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [jsonable(v) for v in value]
+    return value
+
+
+class _Invocation:
+    def __init__(self, deps: Deps, counters: Counters, hard_deadline: float):
+        self.cfg, self.sfdc, self.pusher, self.store = deps.cfg, deps.sfdc, deps.pusher, deps.store
+        self.pubsub_factory = deps.pubsub_factory
+        self.counters = counters
+        self.hard_deadline = hard_deadline
+        self.summary: dict = {"status": "ok"}
+        self.pending: list[dict] = []
+        self.stopped = False  # a push or save failed, or time ran out: commit nothing more
+        self.readers: list = []
+
+    # --- main flow --------------------------------------------------------------------------------
+
+    def run(self) -> None:
+        self.org_id = self.sfdc.org_id
+        checkpoint = self._load_checkpoint()
+        self.saved_replay_ids: dict[str, str] = dict(checkpoint.get("replay_ids") or {})
+        self.replay_ids = dict(self.saved_replay_ids)
+        self.builder = RunBuilder(checkpoint.get("open_runs"))
+        self.held: list[dict] = list(checkpoint.get("held_events") or [])
+        self.paused_until = _ts(checkpoint.get("paused_until"))
+        self.push_failures = int(checkpoint.get("push_failures") or 0)
+        self.push_retry_at = _ts(checkpoint.get("push_retry_at"))
+        # Event time of the oldest run not yet accepted by Monte Carlo, kept while pushes fail.
+        self.oldest_unpushed_at = _ts(checkpoint.get("oldest_unpushed_at"))
+        # Channels whose read position was past the committed one when a push failed, with that
+        # committed position: the failed runs come from these channels.
+        self.stalled_topics: dict[str, str | None] = dict(checkpoint.get("stalled_topics") or {})
+        # Per channel read from EARLIEST: epoch ms before which events are history, not new runs (0 =
+        # none: after a rejected replay id every retained event is newer than the lost position).
+        enabled = set(self.cfg.topics.values())
+        self.anchors: dict[str, int] = {
+            t: int(a) for t, a in (checkpoint.get("anchors") or {}).items() if t in enabled and a is not None
+        }
+        self.committed = _copy(self._state())  # the state the saved checkpoint stands for
+        self.last_saved = _copy(self.committed) if checkpoint else None
+        start_ms = int(time.time() * 1000)
+        new_anchors = False
+        for topic in self.cfg.topics.values():
+            if topic not in self.replay_ids and topic not in self.anchors:
+                new_anchors = True
+                self.anchors[topic] = start_ms - ANCHOR_MARGIN_MS
+                log.info(
+                    "no saved position: reading from EARLIEST; older events only move the position",
+                    extra={"topic": topic, "anchor": _iso(self.anchors[topic] / 1000)},
+                )
+        # A new anchor must survive a failed push: backoff writes carry the committed state.
+        self.committed["anchors"] = dict(self.anchors)
+
+        self.index = self._load_index()
+        self.summary["refresh"] = self._maybe_refresh()
+        self.jobs = (self.index or {}).get("jobs") or {}
+
+        now = time.time()
+        if self.push_retry_at and now < self.push_retry_at:
+            # Monte Carlo rejected the last push: read nothing until the backoff ends.
+            self.summary["status"] = "push_backoff"
+            log.warning(
+                "waiting after failed pushes",
+                extra={"push_failures": self.push_failures, "retry_at": _iso(self.push_retry_at)},
+            )
+            if new_anchors:
+                self._write_backoff()  # else the anchor moves forward each minute of the backoff
+            self._finish()
+            return
+
+        dropped = self.builder.prune(int(time.time() * 1000))
+        if dropped:
+            self.counters.inc("errors", "open_run_expired", dropped)
+        self._prune_held()
+        self._release_held()
+
+        now = time.time()
+        if self.paused_until and now < self.paused_until:
+            self.summary["status"] = "paused"
+            log.warning("reading paused after RESOURCE_EXHAUSTED", extra={"paused_until": _iso(self.paused_until)})
+        else:
+            self.paused_until = None
+            if not self.stopped:
+                self._check_token()
+                self._read()
+
+        if not self.stopped:
+            self._flush()
+        if not self.stopped and self._stall_resolved(self._state()["replay_ids"]):
+            # The failed runs are gone without a push (replay id expired, event type disabled, or the
+            # position moved past them, e.g. their job was deleted). An accepted push clears in _flush.
+            self._clear_stall()
+        if not self.stopped and self._state() != self.last_saved:
+            self._save()
+        self._finish()
+
+    def _finish(self) -> None:
+        self.summary.update(
+            runs_pushed=self.counters.get("runs", "pushed"),
+            push_failures=self.push_failures,
+            oldest_unpushed_age_s=self._oldest_unpushed_age(),
+            held_events=len(self.held),
+            open_runs=len(self.builder.open_runs),
+            paused_until=_iso(self.paused_until),
+        )
+        if self.stopped and self.summary["status"] == "ok":
+            self.summary["status"] = "incomplete"
+
+    # --- state ------------------------------------------------------------------------------------
+
+    def _load_checkpoint(self) -> dict:
+        cp = self.store.read(CHECKPOINT)
+        if cp is None:
+            log.warning(
+                "no checkpoint yet; reading new events only", extra={"location": self.store.location(CHECKPOINT)}
+            )
+            return {}
+        if cp.get("org_id") != self.org_id:
+            log.error("checkpoint belongs to a different org; ignoring it and reading new events only")
+            return {}
+        return cp
+
+    def _state(self) -> dict:
+        replay_ids = dict(self.replay_ids)
+        for r in self.readers:
+            # A rejected replay id must not be saved again: drop it unless a new event replaced it.
+            if r.replay_reset and replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
+                replay_ids.pop(r.topic, None)
+        return {
+            "version": STATE_VERSION,
+            "org_id": self.org_id,
+            "replay_ids": replay_ids,
+            "open_runs": self.builder.open_runs,
+            "held_events": self.held,
+            "paused_until": _iso(self.paused_until),
+            "push_failures": self.push_failures,
+            "push_retry_at": _iso(self.push_retry_at),
+            "oldest_unpushed_at": _iso(self.oldest_unpushed_at),
+            "stalled_topics": dict(self.stalled_topics),
+            "anchors": dict(self.anchors),
+        }
+
+    def _save(self) -> bool:
+        state = self._state()
+        try:
+            self.store.write(CHECKPOINT, {**state, "updated_at": _iso(time.time())})
+        except Exception:
+            self.counters.inc("errors", "checkpoint_save")
+            log.exception("checkpoint save failed; the next invocation re-reads from the previous one")
+            self.stopped = True
+            return False
+        self.last_saved = self.committed = _copy(state)
+        return True
+
+    def _save_push_backoff(self) -> None:
+        """Record the failed push on top of the last committed state (positions not advanced)."""
+        self.push_failures += 1
+        delay = min(PUSH_BACKOFF_SECONDS * 2 ** (self.push_failures - 1), PUSH_BACKOFF_MAX_SECONDS)
+        self.push_retry_at = time.time() + delay
+        self._write_backoff()
+
+    def _write_backoff(self) -> None:
+        """Write the last committed state with this invocation's pause, push backoff and rejection state."""
+        state = {
+            **self.committed,
+            "paused_until": _iso(self.paused_until),  # a RESOURCE_EXHAUSTED pause from this invocation still applies
+            "push_failures": self.push_failures,
+            "push_retry_at": _iso(self.push_retry_at),
+            "oldest_unpushed_at": _iso(self.oldest_unpushed_at),
+            "stalled_topics": dict(self.stalled_topics),
+        }
+        try:
+            self.store.write(CHECKPOINT, {**state, "updated_at": _iso(time.time())})
+        except Exception:
+            self.counters.inc("errors", "checkpoint_save")
+            log.exception("could not record the push backoff")
+
+    def _clear_stall(self) -> None:
+        self.push_failures, self.push_retry_at, self.oldest_unpushed_at = 0, None, None
+        self.stalled_topics = {}
+
+    def _stall_resolved(self, replay_ids: dict) -> bool:
+        """True when, for every stalled channel, the failed runs are taken as gone.
+
+        That is: its committed position moved (``replay_ids`` is what is about to be saved; a reset
+        replay id is never saved again, so a reset counts as a move), there is no committed position,
+        or its event type is no longer enabled. What a pass did or did not read proves nothing on its
+        own: a slow stream or a short budget delivers nothing without the runs being gone.
+
+        Approximate: a channel with no position, or a reset one, reads again from EARLIEST, so its failed
+        runs can still come back after the signals cleared. Only the stall signals clear early; the runs
+        themselves are still re-read and pushed.
+        """
+        if not self.stalled_topics:
+            return False  # only an accepted push clears a stall with no channel position behind it
+        enabled = set(self.cfg.topics.values())
+        return all(
+            topic not in enabled
+            or position is None  # no committed position: the failed runs are re-read from EARLIEST, if retained
+            or replay_ids.get(topic) != position
+            for topic, position in self.stalled_topics.items()
+        )
+
+    def _oldest_unpushed(self) -> float | None:
+        times = [t for t in (_ts(r.get("event_time")) for r in self.pending) if t is not None]
+        if self.oldest_unpushed_at is not None:
+            times.append(self.oldest_unpushed_at)
+        return min(times) if times else None
+
+    def _oldest_unpushed_age(self) -> float | None:
+        oldest = self._oldest_unpushed()
+        return round(time.time() - oldest, 1) if oldest is not None else None
+
+    # --- job index --------------------------------------------------------------------------------
+
+    def _load_index(self) -> dict | None:
+        idx = self.store.read(JOB_INDEX)
+        if idx is not None and idx.get("org_id") != self.org_id:
+            log.error("job index belongs to a different org; ignoring it")
+            return None
+        return idx
+
+    def _maybe_refresh(self) -> str:
+        idx = self.index or {}
+        now = time.time()
+        loaded, attempted = _ts(idx.get("loaded_at")), _ts(idx.get("attempted_at"))
+        interval = self.cfg.job_refresh_seconds
+        # Any attempt, successful or not, waits a full interval: at most 3 list queries per interval.
+        due = not (attempted or loaded) or now - max(loaded or 0, attempted or 0) >= interval
+        if not due:
+            return "not_due"
+        deadline = min(time.monotonic() + REFRESH_BUDGET_SECONDS, self.hard_deadline - PUSH_RESERVE_SECONDS - 5)
+        if deadline - time.monotonic() < 3:
+            log.warning("not enough time left to refresh the job index; trying next invocation")
+            return "skipped_no_time"
+        jobs = dict(idx.get("jobs") or {})
+        refreshed_at = dict(idx.get("refreshed_at") or {})
+        doc = {
+            "version": STATE_VERSION,
+            "org_id": self.org_id,
+            "loaded_at": idx.get("loaded_at"),
+            "refreshed_at": refreshed_at,
+            "jobs": jobs,
+        }
+        doc["attempted_at"] = _iso(now)
+        # Per job type: a type that fails keeps its previous list; the others are still updated.
+        refreshed, last_error = [], None
+        for job_type in self.cfg.event_types:
+            try:
+                jobs[job_type] = fetch_jobs(self.sfdc, job_type, deadline)
+                refreshed_at[job_type] = _iso(now)
+                refreshed.append(job_type)
+            except SalesforceLimitError as e:
+                self.counters.inc("throttled", "rest_request_limit")
+                log.warning(
+                    "API request limit reached; keeping the previous job index", extra={"details": str(e)[:200]}
+                )
+                last_error = "limit"
+                break  # the org is out of API calls: don't spend more
+            except Exception:
+                self.counters.inc("errors", "job_refresh")
+                log.exception("job list refresh failed; keeping the previous list", extra={"job_type": job_type})
+                last_error = "error"
+        doc["last_error"] = last_error
+        if last_error is None:
+            doc["loaded_at"] = _iso(now)
+            result = "refreshed"
+        else:
+            result = "skipped_limit" if last_error == "limit" else "failed"
+        if refreshed:
+            log.info("job index refreshed", extra={t: len(jobs[t]) for t in refreshed})
+        self.index = doc
+        try:
+            self.store.write(JOB_INDEX, doc)
+        except Exception:
+            self.counters.inc("errors", "job_index_save")
+            log.exception("job index save failed")
+        return result
+
+    # --- events -----------------------------------------------------------------------------------
+
+    def _prune_held(self) -> None:
+        now_ms = int(time.time() * 1000)
+        keep = []
+        for h in self.held:
+            if h.get("channel") not in self.cfg.topics:
+                self.counters.inc("held", "dropped_disabled")
+                log.warning(
+                    "held event for an event type no longer enabled; dropped", extra={"channel": h.get("channel")}
+                )
+            elif (
+                now_ms - int(h.get("held_at_ms") or 0) > HELD_MAX_AGE_MS
+                and resolve(self.jobs, h["channel"], h.get("event") or {})[1] is None
+            ):
+                # Only events whose job is still unknown expire; a released one waiting on a failed push stays.
+                self.counters.inc("held", "dropped_expired")
+                log.warning(
+                    "held event's job never appeared in the job index; dropped", extra={"channel": h.get("channel")}
+                )
+            else:
+                keep.append(h)
+        self.held = keep
+
+    def _release_held(self) -> None:
+        """Retry held events whose job type's list was refreshed after they were held."""
+        refreshed_at = (self.index or {}).get("refreshed_at") or {}
+        ready = []
+        for h in self.held:
+            refreshed = _ts(refreshed_at.get(h.get("channel")))
+            if refreshed and h.get("held_at_ms", 0) < refreshed * 1000:
+                ready.append(h)
+        for item in ready:
+            if self.stopped:
+                return
+            self.held.remove(item)
+            self.counters.inc("held", "retried")
+            self._handle(item["channel"], item["event"], from_held=True)
+
+    def _handle(self, channel_type: str, event: dict, from_held: bool = False, replay_id: str | None = None) -> None:
+        runs: list[dict] = []
+        try:
+            job_type, job_id, key = resolve(self.jobs, channel_type, event)
+            if job_type != SKIP and job_id is not None:
+                if not is_known_status(job_type, event):
+                    self.counters.inc("errors", "unknown_status")
+                    log.warning(
+                        "unknown run status; handled as not ended",
+                        extra={"job_type": job_type, "job_source_id": job_id, "status": raw_status(job_type, event)},
+                    )
+                runs = self.builder.process(job_type, job_id, event)
+        except Exception as e:  # noqa: BLE001 - any error in one event's data
+            # One bad event must not fail every invocation that re-reads it: skip it (its position has
+            # already moved; RunBuilder left the job's open run as it was). No payload in the log.
+            self.counters.inc("errors", "event_processing")
+            log.error(  # not log.exception: the exception text can carry event values
+                "could not build runs from an event; skipping it",
+                extra={
+                    "channel": channel_type,
+                    "replay_id": replay_id,
+                    "from_held": from_held,
+                    "error": type(e).__name__,
+                },
+            )
+            return
+        if job_type == SKIP:
+            self.counters.inc("events", "not_a_run")
+        elif job_id is not None:
+            self.counters.inc("runs", "built", len(runs))
+            self.pending += runs
+            if len(self.pending) >= BATCH_LIMIT:
+                self._flush()
+        elif from_held:
+            self.counters.inc("held", "dropped_unknown_job")
+            log.warning("job still unknown after a refresh; event dropped", extra={"job_type": job_type, "key": key})
+        elif len(self.held) >= MAX_HELD_EVENTS:
+            self.counters.inc("held", "dropped_full")
+            log.warning("too many held events; event dropped", extra={"job_type": job_type, "key": key})
+        else:
+            self.held.append({"channel": channel_type, "held_at_ms": int(time.time() * 1000), "event": jsonable(event)})
+            self.counters.inc("held", "added")
+            log.info(
+                "event for a job not in the job index; held until the next refresh",
+                extra={"job_type": job_type, "key": key},
+            )
+
+    def _consume(self, item: tuple) -> None:
+        channel_type, event, replay_id = item
+        topic = self.cfg.topics[channel_type]
+        # Position first: a batch pushed while handling this event covers it.
+        self.replay_ids[topic] = replay_id
+        if event is None:
+            self.counters.inc("keepalives", channel_type)
+            return
+        self.counters.inc("events", channel_type)
+        anchor = self.anchors.get(topic)
+        if anchor is not None:
+            created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate"))
+            if created is not None and created < anchor:
+                self.counters.inc("events", "before_anchor")
+                return
+            if created is not None:
+                del self.anchors[topic]  # events arrive in publish order: the rest are newer
+        self._handle(channel_type, event, replay_id=replay_id)
+
+    def _check_token(self) -> None:
+        """Replace a token Salesforce no longer honours: Pub/Sub would deliver nothing, silently."""
+        deadline = min(time.monotonic() + TOKEN_CHECK_BUDGET_SECONDS, self.hard_deadline - PUSH_RESERVE_SECONDS)
+        try:
+            self.sfdc.check_token(deadline)
+        except BudgetExceeded:
+            pass  # _read decides whether there is time left to read
+        except SalesforceAuthError:
+            raise  # the login itself failed: handler() reloads the secret
+        except SalesforceLimitError as e:
+            self.counters.inc("throttled", "rest_request_limit")
+            log.warning(
+                "API request limit reached; reading without checking the token", extra={"details": str(e)[:200]}
+            )
+        except Exception:  # optional: never let it stop the invocation
+            self.counters.inc("errors", "token_check")
+            log.exception("could not check the Salesforce access token; reading with it")
+
+    def _read(self) -> None:
+        from .pubsub import ChannelReader
+
+        now = time.monotonic()
+        latest_end = self.hard_deadline - PUSH_RESERVE_SECONDS
+        read_end = min(now + self.cfg.read_budget_seconds, latest_end)
+        if latest_end - now < 2:
+            log.warning("not enough time left to read events; trying next invocation")
+            self.summary["read"] = "skipped_no_time"
+            return
+        out: queue.Queue = queue.Queue()
+        stub, close = self.pubsub_factory()
+        self.readers = [
+            ChannelReader(stub, self.sfdc, ct, topic, self.replay_ids.get(topic), out, self.counters)
+            for ct, topic in self.cfg.topics.items()
+        ]
+        try:
+            for r in self.readers:
+                r.start()
+            reason = self._read_loop(out, read_end)
+        finally:
+            for r in self.readers:
+                r.cancel()
+            close()  # also ends a reader blocked in GetSchema
+            join_until = min(time.monotonic() + 2, self.hard_deadline)
+            for r in self.readers:
+                r.join(timeout=max(join_until - time.monotonic(), 0))
+        for r in self.readers:
+            if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
+                # Rejected and nothing read since: read everything retained next time, skipping none.
+                self.anchors[r.topic] = 0
+        if any(r.resource_exhausted for r in self.readers):
+            self.paused_until = time.time() + self.cfg.resource_exhausted_backoff_seconds
+            if self.stopped and self.push_retry_at:
+                # A push already failed and recorded its backoff: add the pause to that record.
+                self._write_backoff()
+            if self.summary["status"] == "ok":  # a push failure stays the reported status
+                self.summary["status"] = "paused"
+        self.summary["read"] = reason
+        errors = {r.channel_type: r.error for r in self.readers if r.error}
+        if errors and self.summary["status"] == "ok":
+            self.summary["status"] = "read_error"
+            self.summary["read_errors"] = errors
+
+    def _read_loop(self, out: queue.Queue, read_end: float) -> str:
+        """Consume events until every reader has ended; return why reading stopped."""
+        reason = "drained"
+        while True:
+            now = time.monotonic()
+            if reason == "drained":
+                if any(r.resource_exhausted for r in self.readers):
+                    reason = "resource_exhausted"
+                elif self.stopped:
+                    reason = "stopped"
+                elif now >= read_end:
+                    reason = "budget"
+                if reason != "drained":
+                    for r in self.readers:
+                        r.cancel()
+            if now >= self.hard_deadline - PUSH_RESERVE_SECONDS / 2:
+                log.warning("readers did not stop in time; leaving the rest for the next invocation")
+                return "hard_deadline"
+            try:
+                item = out.get(timeout=0.1)
+            except queue.Empty:
+                item = None
+            if item is not None:
+                if not self.stopped:
+                    self._consume(item)
+                continue
+            now = time.monotonic()
+            for r in self.readers:
+                if (
+                    r.is_alive()
+                    and not r.cancelled
+                    and r.drained(now, self.cfg.quiet_seconds, self.cfg.first_event_wait_seconds)
+                ):
+                    r.cancel()
+            if all(not r.is_alive() for r in self.readers) and out.empty():
+                return reason
+
+    # --- push -------------------------------------------------------------------------------------
+
+    def _flush(self) -> None:
+        """Push pending runs in batches; save the checkpoint after each accepted batch."""
+        while self.pending and not self.stopped:
+            batch = self.pending[:BATCH_LIMIT]
+            if not self._push(batch):
+                return
+            self.push_failures, self.push_retry_at, self.stalled_topics = 0, None, {}
+            del self.pending[:BATCH_LIMIT]
+            # The checkpoint may only cover events whose runs are all accepted. Batches are
+            # flushed as soon as they fill, so this is after every batch.
+            if not self.pending:
+                self.oldest_unpushed_at = None  # every run up to here is accepted
+                self._save()
+
+    def _push(self, batch: list[dict]) -> bool:
+        """Push one batch; False (and ``stopped``) if it must be retried by a later invocation.
+
+        Every failure, including a batch Monte Carlo rejects as invalid (400/413/422), is retried on the
+        push backoff: nothing is skipped and the checkpoint stays where it is.
+        """
+        remaining = self.hard_deadline - time.monotonic()
+        if remaining < MIN_PUSH_SECONDS:
+            self.counters.inc("errors", "deadline")
+            log.warning(
+                "out of time; unpushed runs are re-sent next invocation", extra={"pending_runs": len(self.pending)}
+            )
+            self.stopped = True
+            return False
+        self.counters.inc("rest_calls", "mc_push")
+        try:
+            self.pusher.push_batch(batch, timeout=min(PUSH_TIMEOUT_SECONDS, remaining))
+        except PushError as e:
+            self._push_failed(e, batch)
+            return False
+        self.counters.inc("runs", "pushed", len(batch))
+        return True
+
+    def _push_failed(self, e: PushError, batch: list[dict]) -> None:
+        if e.status == 429:
+            self.counters.inc("throttled", "mc_push_429")
+        elif e.status in INVALID_PUSH_STATUSES:
+            self.counters.inc("errors", "push_invalid")
+        else:
+            self.counters.inc("errors", "push")
+        if e.status in (401, 403):
+            self.summary["push_auth_failed"] = True
+        self.stopped = True
+        self.summary["status"] = "push_failed"
+        self.oldest_unpushed_at = self._oldest_unpushed()
+        committed = self.committed.get("replay_ids") or {}
+        for topic, rid in self.replay_ids.items():
+            if rid != committed.get(topic):
+                self.stalled_topics.setdefault(topic, committed.get(topic))
+        self._save_push_backoff()
+        if e.status in INVALID_PUSH_STATUSES:
+            log.error(
+                "Monte Carlo rejected the batch as invalid; pushing is stalled until the run or the request is fixed",
+                extra={
+                    "http_status": e.status,
+                    "batch_size": len(batch),
+                    "first_run_source_id": batch[0].get("run_source_id") if batch else None,
+                    "last_run_source_id": batch[-1].get("run_source_id") if batch else None,
+                    "push_failures": self.push_failures,
+                    "response_excerpt": e.body,
+                },
+            )
+        else:
+            log.error(
+                "push failed; checkpoint not advanced",
+                extra={"http_status": e.status, "push_failures": self.push_failures, "details": str(e)[:300]},
+            )

@@ -1,0 +1,472 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Monte Carlo Salesforce Data Cloud run-events collector. A Lambda function, started every minute,
+  that reads Salesforce Data Cloud job status events and sends job runs to Monte Carlo.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Package }
+        Parameters: [PackageS3Bucket, PackageS3Key, PackageVersion, Architecture]
+      - Label: { default: Credentials }
+        Parameters: [SalesforceSecretArn, SalesforceLoginUrl, MonteCarloSecretArn, SecretsKmsKeyArn]
+      - Label: { default: Monte Carlo }
+        Parameters: [MonteCarloEtlContainerUuid, MonteCarloIngestEndpoint]
+      - Label: { default: Collector }
+        Parameters: [FunctionName, ScheduleState, JobRefreshSeconds, StateBucketName, StatePrefix]
+      - Label: { default: Logs and alarms }
+        Parameters: [CreateLogGroup, LogRetentionDays, PushStalledAlarmSeconds, AlarmSnsTopicArn]
+      - Label: { default: Monte Carlo support access }
+        Parameters: [MonteCarloAgentRoleName]
+
+Parameters:
+  PackageS3Bucket:
+    Type: String
+    Description: >-
+      S3 bucket in this account and region that holds the deployment zip (copy the release zip
+      there first; see docs/deployment.md).
+    MinLength: 3
+  PackageS3Key:
+    Type: String
+    Default: ""
+    Description: >-
+      Object key of the zip. Leave empty to use the release file name,
+      sfdc-run-events-<PackageVersion>-<Architecture>.zip, at the root of the bucket. Use a new key
+      for every version: CloudFormation only updates the function when the key changes.
+  PackageVersion:
+    Type: String
+    Default: 0.2.0
+    Description: Release version. Only used to build the default PackageS3Key.
+    AllowedPattern: '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$'
+  Architecture:
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64, x86_64]
+    Description: CPU architecture. Must match the zip. arm64 costs about 20% less.
+
+  SalesforceSecretArn:
+    Type: String
+    Description: Full ARN of the Secrets Manager secret with the Salesforce JWT Bearer credentials.
+    AllowedPattern: '^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be the full secret ARN, including the 6-character suffix.
+  SalesforceLoginUrl:
+    Type: String
+    Default: https://login.salesforce.com
+    AllowedValues: [https://login.salesforce.com, https://test.salesforce.com]
+    Description: >-
+      Salesforce login server the JWT is issued for. Use https://test.salesforce.com for a sandbox.
+  MonteCarloSecretArn:
+    Type: String
+    Description: Full ARN of the Secrets Manager secret with the Monte Carlo ingestion key.
+    AllowedPattern: '^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be the full secret ARN, including the 6-character suffix.
+  SecretsKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: >-
+      ARN of the customer managed KMS key that encrypts the two secrets. Leave empty if they use
+      the AWS managed key (aws/secretsmanager).
+
+  MonteCarloEtlContainerUuid:
+    Type: String
+    Description: UUID of the Salesforce Data Cloud integration in Monte Carlo.
+    AllowedPattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  MonteCarloIngestEndpoint:
+    Type: String
+    Default: https://integrations.getmontecarlo.com
+    Description: Monte Carlo ingestion endpoint.
+    AllowedPattern: '^https://[^\s/]+$'
+
+  FunctionName:
+    Type: String
+    Default: mc-sfdc-run-events
+    Description: >-
+      Name of the Lambda function and its schedule. Use a different name for each Salesforce org
+      in the same account and region.
+    AllowedPattern: '^[A-Za-z0-9_-]{1,64}$'
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: DISABLED pauses the collector. When enabled again it continues from where it stopped.
+  JobRefreshSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 300
+    Description: How often the list of Data Cloud jobs is reloaded from Salesforce, in seconds.
+  StateBucketName:
+    Type: String
+    Default: ""
+    Description: >-
+      Existing S3 bucket for the collector's state. Leave empty to create an encrypted, private
+      bucket for it.
+  StatePrefix:
+    Type: String
+    Default: sfdc-run-events/
+    Description: Key prefix for the state objects. Must end with "/".
+    AllowedPattern: '^[A-Za-z0-9!_.*()-][A-Za-z0-9!_.*()/-]*/$'
+
+  CreateLogGroup:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the /montecarlo/sfdc-run-events log group. Set to false for a second stack in the same
+      account and region; it then logs to the group the first stack created.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: Days to keep the collector's logs.
+  PushStalledAlarmSeconds:
+    Type: Number
+    Default: 1800
+    MinValue: 300
+    Description: >-
+      The push-stalled alarm fires when a run has been waiting this long, in seconds, because
+      Monte Carlo keeps refusing or failing the push.
+  AlarmSnsTopicArn:
+    Type: String
+    Default: ""
+    Description: SNS topic to notify when an alarm changes state. Leave empty for no notification.
+
+  MonteCarloAgentRoleName:
+    Type: String
+    Default: ""
+    Description: >-
+      Name (not ARN) of the execution role of your Monte Carlo agent, if the agent runs in this
+      account and region. When set, the role can read this collector's logs, so Monte Carlo support
+      can read them through the agent. Leave empty to grant nothing.
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{0,64}$'
+    ConstraintDescription: must be a role name (the part after the last "/" of the role ARN), or empty.
+
+Conditions:
+  DefaultPackageKey: !Equals [!Ref PackageS3Key, ""]
+  UseSecretsKmsKey: !Not [!Equals [!Ref SecretsKmsKeyArn, ""]]
+  CreateStateBucket: !Equals [!Ref StateBucketName, ""]
+  CreateLogGroupCond: !Equals [!Ref CreateLogGroup, "true"]
+  NotifyAlarms: !Not [!Equals [!Ref AlarmSnsTopicArn, ""]]
+  GrantAgentLogRead: !Not [!Equals [!Ref MonteCarloAgentRoleName, ""]]
+
+Resources:
+  StateBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateStateBucket
+    # Keeps the collector's position in the event streams if the stack is deleted or recreated.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateStateBucket
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub "${StateBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CreateLogGroupCond
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /montecarlo/sfdc-run-events
+      RetentionInDays: !Ref LogRetentionDays
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Monte Carlo Salesforce Data Cloud run-events collector
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: sfdc-run-events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref SalesforceSecretArn
+                  - !Ref MonteCarloSecretArn
+              - !If
+                - UseSecretsKmsKey
+                - Sid: DecryptSecrets
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref SecretsKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - !Ref AWS::NoValue
+              - Sid: ReadWriteState
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/${StatePrefix}*"
+                  - Bucket: !If [CreateStateBucket, !Ref StateBucket, !Ref StateBucketName]
+              - Sid: ListState
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}"
+                  - Bucket: !If [CreateStateBucket, !Ref StateBucket, !Ref StateBucketName]
+                # No s3:prefix condition: S3 only answers NoSuchKey (instead of AccessDenied) for a
+                # missing object when ListBucket is granted unconditionally, and the collector
+                # needs NoSuchKey to recognise its first run.
+              - Sid: WriteLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/montecarlo/sfdc-run-events:*"
+
+  # Read-only access to the collector's logs for the Monte Carlo agent's role, so support can read
+  # them through the agent. The agent looks for the group in its own account and region.
+  AgentLogReadPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: GrantAgentLogRead
+    Properties:
+      RoleName: !Ref MonteCarloAgentRoleName
+      PolicyName: !Sub "${FunctionName}-read-logs"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadCollectorLogs
+            Effect: Allow
+            Action:
+              - logs:FilterLogEvents
+              - logs:StartQuery
+              - logs:GetQueryResults
+              - logs:Describe*
+            Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/montecarlo/sfdc-run-events:*"
+          # StopQuery names a query id, not a log group, so it can't be limited to this group. The
+          # agent's own stack grants the same.
+          - Sid: StopQueries
+            Effect: Allow
+            Action: logs:StopQuery
+            Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref FunctionName
+      Description: Monte Carlo Salesforce Data Cloud run-events collector
+      Runtime: python3.12
+      Handler: app.handler.handler
+      Architectures: [!Ref Architecture]
+      MemorySize: 512
+      Timeout: 50
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt FunctionRole.Arn
+      Code:
+        S3Bucket: !Ref PackageS3Bucket
+        S3Key: !If
+          - DefaultPackageKey
+          - !Sub "sfdc-run-events-${PackageVersion}-${Architecture}.zip"
+          - !Ref PackageS3Key
+      LoggingConfig:
+        LogGroup: !If [CreateLogGroupCond, !Ref LogGroup, /montecarlo/sfdc-run-events]
+        LogFormat: Text
+      Environment:
+        Variables:
+          SFDC_SECRET_ARN: !Ref SalesforceSecretArn
+          SFDC_JWT_AUDIENCE: !Ref SalesforceLoginUrl
+          MC_SECRET_ARN: !Ref MonteCarloSecretArn
+          MC_ETL_CONTAINER_UUID: !Ref MonteCarloEtlContainerUuid
+          MC_INGEST_ENDPOINT: !Ref MonteCarloIngestEndpoint
+          STATE_S3_URI: !Sub
+            - "s3://${Bucket}/${StatePrefix}"
+            - Bucket: !If [CreateStateBucket, !Ref StateBucket, !Ref StateBucketName]
+          JOB_REFRESH_SECONDS: !Ref JobRefreshSeconds
+          # The three channels docs/deployment.md asks the Salesforce user to have access to.
+          EVENT_TYPES: data_stream,data_graph,search_index
+
+  # The schedule invokes the function asynchronously. No retries after an error, and an invocation
+  # that can't start (the previous one still running) waits at most 60 s before it is dropped, so
+  # invocations never pile up. The next minute's run picks up the same events.
+  FunctionEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Function
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets EventBridge Scheduler start the Monte Carlo run-events collector
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: invoke-function
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt Function.Arn
+
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Ref FunctionName
+      Description: Starts the Monte Carlo run-events collector every minute
+      ScheduleExpression: rate(1 minute)
+      State: !Ref ScheduleState
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt Function.Arn
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: "{}"
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+          MaximumEventAgeInSeconds: 60
+
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${FunctionName}-errors"
+      AlarmDescription: >-
+        The Monte Carlo run-events collector failed in each of the last 3 five-minute periods.
+        Check its logs in /montecarlo/sfdc-run-events.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyAlarms, [!Ref AlarmSnsTopicArn], !Ref AWS::NoValue]
+      OKActions: !If [NotifyAlarms, [!Ref AlarmSnsTopicArn], !Ref AWS::NoValue]
+
+  ThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${FunctionName}-throttles"
+      AlarmDescription: >-
+        Invocations of the Monte Carlo run-events collector were throttled in each of the last 3
+        five-minute periods, so runs may be delayed.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyAlarms, [!Ref AlarmSnsTopicArn], !Ref AWS::NoValue]
+      OKActions: !If [NotifyAlarms, [!Ref AlarmSnsTopicArn], !Ref AWS::NoValue]
+
+  # Pushing is retried every run while Monte Carlo refuses or fails it, so the function itself
+  # succeeds and the errors alarm stays quiet. The invocation summary line reports how long the
+  # oldest run has been waiting; this alarm fires when that stays above the threshold.
+  PushStalledMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !If [CreateLogGroupCond, !Ref LogGroup, /montecarlo/sfdc-run-events]
+      FilterName: !Sub "${FunctionName}-oldest-unpushed-age"
+      # Matches only this function's lines, so collectors sharing the log group don't mix.
+      FilterPattern: !Sub '{ ($.msg = "invocation summary") && ($.extra.lambda_function = "${FunctionName}") && ($.extra.summary.push_failures >= 1) && ($.extra.summary.oldest_unpushed_age_s > 0) }'
+      MetricTransformations:
+        - MetricNamespace: MonteCarlo/SfdcRunEvents
+          MetricName: !Sub "${FunctionName}-OldestUnpushedAgeSeconds"
+          MetricValue: $.extra.summary.oldest_unpushed_age_s
+          Unit: Seconds
+
+  PushStalledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: PushStalledMetricFilter
+    Properties:
+      AlarmName: !Sub "${FunctionName}-push-stalled"
+      AlarmDescription: >-
+        Runs have been waiting to reach Monte Carlo for longer than the threshold because pushes
+        keep failing. Nothing is lost while this lasts, but nothing new reaches Monte Carlo. Look
+        for push errors in /montecarlo/sfdc-run-events.
+      Namespace: MonteCarlo/SfdcRunEvents
+      MetricName: !Sub "${FunctionName}-OldestUnpushedAgeSeconds"
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref PushStalledAlarmSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyAlarms, [!Ref AlarmSnsTopicArn], !Ref AWS::NoValue]
+      OKActions: !If [NotifyAlarms, [!Ref AlarmSnsTopicArn], !Ref AWS::NoValue]
+
+Outputs:
+  FunctionName:
+    Value: !Ref Function
+  FunctionArn:
+    Value: !GetAtt Function.Arn
+  ScheduleName:
+    Value: !Ref Schedule
+  StateS3Uri:
+    Value: !Sub
+      - "s3://${Bucket}/${StatePrefix}"
+      - Bucket: !If [CreateStateBucket, !Ref StateBucket, !Ref StateBucketName]
+  LogGroupName:
+    Description: >-
+      The collector's log group. To let your Monte Carlo agent serve these logs, add this name to
+      the agent's MCD_ALLOWED_LOG_GROUPS environment variable.
+    Value: /montecarlo/sfdc-run-events
