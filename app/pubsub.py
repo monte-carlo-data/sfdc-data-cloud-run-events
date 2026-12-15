@@ -10,9 +10,11 @@ EARLIEST: Pub/Sub only reveals a position with an event or a keep-alive (sent wi
 one-minute reader starting at LATEST would miss everything published between invocations. The
 handler decides which retained events are too old to become runs.
 
-Errors handled here: an invalid or expired replay id resubscribes from EARLIEST and logs it; a
-refused token (UNAUTHENTICATED, or INTERNAL with the ``auth.error`` code Salesforce documents for a
-session it no longer accepts) logs in again once; RESOURCE_EXHAUSTED stops the reader and is
+Errors handled here: an invalid or expired replay id resubscribes from EARLIEST and logs it (a
+WARNING when the channel was read to its end recently, so nothing after the position can have
+expired; an ERROR "gap" otherwise, see ``QUIET_EXPIRY_MAX_SECONDS``); a refused token
+(UNAUTHENTICATED, or INTERNAL with the ``auth.error`` code Salesforce documents for a session it no
+longer accepts) logs in again once; RESOURCE_EXHAUSTED stops the reader and is
 reported to the handler, which pauses reading.
 """
 
@@ -47,6 +49,18 @@ AUTH_ERROR_CODE = "sfdc.platform.eventbus.grpc.service.auth.error"
 FETCH_BATCH = 100
 # Stop asking Salesforce for more while this many events wait to be processed.
 MAX_BUFFERED_EVENTS = 2000
+# A saved replay id is rejected once Salesforce no longer keeps it. A channel with no event for longer
+# than the retention (documented as 72 h) never moves its position, so its replay id expires although
+# nothing after it was ever published. Every event after the position was published after the channel
+# was last read to its end (that read would have delivered it), so if that read is younger than the
+# retention, every such event is still retained and reading from EARLIEST collects it: no gap.
+# 48 h, not 72 h, so a real gap is never reported as "no events missed": 24 h of margin under the
+# documented retention covers a retention shorter than documented and the ways a read can end "at the
+# end" without being there (an access token Salesforce stopped honouring delivers nothing until the token
+# check or a new function instance replaces it; a slow first delivery looks like a quiet channel). A
+# collector that runs every minute reads within minutes, so the margin only matters after a pause
+# between 48 h and 72 h, which is then reported as a possible gap.
+QUIET_EXPIRY_MAX_SECONDS = 48 * 3600
 log = logging.getLogger(__name__)
 
 _SCHEMAS: dict[str, avro.schema.Schema] = {}  # schema id -> parsed schema, kept across warm invocations
@@ -90,11 +104,14 @@ class ChannelReader(threading.Thread):
         replay_id_b64: str | None,
         out: queue.Queue,
         counters: Counters,
+        read_at: float | None = None,
     ):
         super().__init__(name=f"read-{channel_type}", daemon=True)
         self.stub, self.sfdc, self.channel_type, self.topic = stub, sfdc, channel_type, topic
         self.replay_id = base64.b64decode(replay_id_b64) if replay_id_b64 else None
         self.out, self.counters = out, counters
+        # Epoch seconds of the last read of this channel that reached its end (from the checkpoint).
+        self.read_at = read_at
         self._cancelled = threading.Event()
         self._call = None
         self._access_token: str | None = None
@@ -103,7 +120,9 @@ class ChannelReader(threading.Thread):
         self.connected_at: float | None = None
         self.last_activity: float | None = None
         self.received_any = False
+        self.subscribed_at: float | None = None  # epoch seconds of the current subscription
         # Outcome, read by the handler after the thread ends.
+        self.caught_up = False  # stopped by the handler because the channel was read to its end
         self.replay_reset = False  # the saved replay id was rejected; it must not be reused
         self.resource_exhausted = False
         self.error: str | None = None
@@ -113,6 +132,11 @@ class ChannelReader(threading.Thread):
         with self._call_lock:
             if self._call is not None:
                 self._call.cancel()
+
+    def cancel_drained(self) -> None:
+        """Stop a channel the handler found read to its end."""
+        self.caught_up = True
+        self.cancel()
 
     @property
     def cancelled(self) -> bool:
@@ -148,12 +172,7 @@ class ChannelReader(threading.Thread):
                     )
                 if code == grpc.StatusCode.INVALID_ARGUMENT and "replay" in details.lower() and not replay_retried:
                     replay_retried = True
-                    self.counters.inc("errors", "replay_id_invalid")
-                    log.exception(
-                        "saved replay id rejected (expired or invalid); resuming from EARLIEST - events older than "
-                        "the 72 h retention since the last checkpoint on this channel are not collected (gap)",
-                        extra={"topic": self.topic, "details": details[:200]},
-                    )
+                    self._log_rejected_replay_id(details)
                     self.replay_id = None
                     self.replay_reset = True
                     continue
@@ -176,6 +195,28 @@ class ChannelReader(threading.Thread):
                 self.counters.inc("errors", "reader")
                 log.exception("channel reader failed", extra={"topic": self.topic})
                 return
+
+    def _log_rejected_replay_id(self, details: str) -> None:
+        age = time.time() - self.read_at if self.read_at is not None else None
+        extra = {
+            "topic": self.topic,
+            "details": details[:200],
+            "last_read_age_s": round(age) if age is not None else None,
+        }
+        if age is not None and 0 <= age < QUIET_EXPIRY_MAX_SECONDS:
+            self.counters.inc("replay", "expired_after_quiet")
+            log.warning(
+                "saved replay id expired after a quiet period; resuming from EARLIEST - the channel was read to "
+                "its end recently, so no events were missed",
+                extra=extra,
+            )
+            return
+        self.counters.inc("errors", "replay_id_invalid")
+        log.exception(
+            "saved replay id rejected (expired or invalid); resuming from EARLIEST - events older than "
+            "the 72 h retention since the last checkpoint on this channel are not collected (gap)",
+            extra=extra,
+        )
 
     def _stream(self) -> None:
         requests: queue.Queue = queue.Queue()
@@ -202,6 +243,7 @@ class ChannelReader(threading.Thread):
             self._call = self.stub.Subscribe(request_iter(), metadata=metadata)
         self.counters.inc("grpc_calls", "subscribe")
         self.connected_at = self.last_activity = time.monotonic()
+        self.subscribed_at = time.time()
         self.received_any = False
         log.info("subscribed", extra={"topic": self.topic, "from": "replay_id" if self.replay_id else "EARLIEST"})
         try:

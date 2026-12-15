@@ -7,7 +7,18 @@ from collections import Counter
 class Counters:
     """Thread-safe named counters grouped by category (``rest_calls``, ``events``, ...)."""
 
-    CATEGORIES = ("rest_calls", "grpc_calls", "events", "keepalives", "runs", "held", "errors", "throttled", "auth")
+    CATEGORIES = (
+        "rest_calls",
+        "grpc_calls",
+        "events",
+        "keepalives",
+        "runs",
+        "held",
+        "errors",
+        "throttled",
+        "auth",
+        "replay",
+    )
 
     def __init__(self) -> None:
         self._lock = threading.Lock()

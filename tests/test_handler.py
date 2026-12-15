@@ -11,6 +11,7 @@ from app import handler as handler_module
 from app.config import TOPICS
 from app.handler import _iso
 from app.logs import JsonFormatter
+from app.pubsub import QUIET_EXPIRY_MAX_SECONDS
 from tests.fakes import ORG_ID, PUBSUB_AUTH_ERROR, RpcError, World, rid_bytes
 
 T0 = (int(time.time()) - 3600) * 1000  # ms, recent: open runs older than 7 days are pruned
@@ -1430,3 +1431,151 @@ def test_another_internal_error_is_not_taken_for_a_rejected_token(monkeypatch):
     summary = w.invoke()
     assert summary["status"] == "read_error" and w.sfdc.logins == 1
     assert w.sfdc.counters.get("errors", "pubsub_internal") == 3
+
+
+# --- a saved replay id that expired -----------------------------------------------------------------
+
+
+def _replay_lines(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "replay id" in r.getMessage()]
+
+
+def test_a_quiet_channel_read_recently_logs_an_expired_position_as_a_warning_not_a_gap(caplog):
+    """The channel was read to its end every minute and had no event: its expired position lost nothing."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()  # read to the end: nothing after the saved position
+    w.org.rejected_replay_ids.add(rid_bytes(0))  # Salesforce no longer keeps the saved position
+    w.org.publish("data_stream", ds_event(1))  # retained, published after the last read
+    with caplog.at_level(logging.INFO):
+        summary = w.invoke()
+    lines = _replay_lines(caplog)
+    assert [r.levelno for r in lines] == [logging.WARNING] * 3  # every channel was quiet
+    assert all("no events were missed" in r.getMessage() and "gap" not in r.getMessage() for r in lines)
+    counters = _summary_line(caplog)["counters"]
+    assert counters["replay"] == {"expired_after_quiet": 3}
+    assert "replay_id_invalid" not in counters["errors"]
+    presets = [p for t, _, p in w.org.subscribes if t == DS_TOPIC]
+    assert presets[-2:] == [2, 1]  # CUSTOM, then EARLIEST
+    assert summary["status"] == "ok"
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+
+
+def _read_at(world: World, channel: str) -> float | None:
+    value = (world.checkpoint().get("read_at") or {}).get(TOPICS[channel])
+    return handler_module._ts(value)
+
+
+def _summary_counters(caplog) -> dict:
+    return _summary_line(caplog)["counters"]
+
+
+def test_a_collector_paused_longer_than_the_threshold_still_reports_the_gap(caplog):
+    w = World(jobs=JOBS)
+    last_read = time.time() - QUIET_EXPIRY_MAX_SECONDS - 60
+    seed(w, read_at={t: _iso(last_read) for t in TOPICS.values()})
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    lines = _replay_lines(caplog)
+    assert [r.levelno for r in lines] == [logging.ERROR] * 3
+    assert all("(gap)" in r.getMessage() for r in lines)
+    counters = _summary_counters(caplog)
+    assert counters["errors"]["replay_id_invalid"] == 3 and not counters["replay"]
+    assert [p for t, _, p in w.org.subscribes if t == DS_TOPIC] == [2, 1]  # still resumes from EARLIEST
+
+
+def test_a_checkpoint_without_read_times_reports_a_rejected_replay_id_as_a_gap_then_records_them(caplog):
+    w = World(jobs=JOBS)
+    seed(w)  # saved by an earlier version: no read_at
+    assert "read_at" not in w.checkpoint()
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [r.levelno for r in _replay_lines(caplog)] == [logging.ERROR] * 3
+    assert _summary_counters(caplog)["errors"]["replay_id_invalid"] == 3
+    for channel in TOPICS:
+        assert time.time() - _read_at(w, channel) < 60
+
+
+def test_a_quiet_channel_records_its_read_time_at_most_once_an_hour():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    first = _read_at(w, "data_stream")
+    w.invoke()
+    assert _read_at(w, "data_stream") == first  # quiet invocations don't rewrite the checkpoint
+    two_hours_ago = time.time() - 7200
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(two_hours_ago)}})
+    w.invoke()
+    assert time.time() - _read_at(w, "data_stream") < 60
+
+
+def test_a_read_time_in_the_future_is_replaced():
+    w = World(jobs=JOBS)
+    seed(w, read_at={DS_TOPIC: _iso(time.time() + 7200)})  # the clock went back
+    w.invoke()
+    assert time.time() - _read_at(w, "data_stream") < 60
+
+
+def test_a_read_time_in_the_future_is_not_trusted(caplog):
+    w = World(jobs=JOBS)
+    seed(w, read_at={t: _iso(time.time() + 7200) for t in TOPICS.values()})
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [r.levelno for r in _replay_lines(caplog)] == [logging.ERROR] * 3
+
+
+def test_a_failed_subscription_does_not_advance_the_read_time():
+    w = World(jobs=JOBS)
+    two_hours_ago = time.time() - 7200
+    seed(w, read_at={t: _iso(two_hours_ago) for t in TOPICS.values()})
+    w.org.unavailable.add(DS_TOPIC)
+    summary = w.invoke()
+    assert summary["status"] == "read_error"
+    assert _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)
+    assert time.time() - _read_at(w, "search_index") < 60  # the other channels were read to their end
+
+
+def test_a_read_stopped_by_the_budget_does_not_advance_the_read_time():
+    """A backlog not read to its end proves nothing about the age of the events after the position."""
+    w = World(jobs=JOBS, read_budget_seconds=0.5)
+    two_hours_ago = time.time() - 7200
+    seed(w, read_at={t: _iso(two_hours_ago) for t in TOPICS.values()})
+    w.org.endless.add(DS_TOPIC)
+    w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
+    w.invoke()
+    assert replay_of(w, "data_stream") > 0  # the position moved
+    assert _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)
+
+
+def test_a_failed_push_keeps_the_committed_read_time():
+    w = World(jobs=JOBS)
+    two_hours_ago = time.time() - 7200
+    seed(w, read_at={t: _iso(two_hours_ago) for t in TOPICS.values()})
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on.add(1)
+    w.invoke()
+    assert replay_of(w, "data_stream") == 0
+    assert _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)
+
+
+def test_a_failed_save_keeps_the_saved_position_and_read_time(caplog):
+    w = World(jobs=JOBS)
+    two_hours_ago = time.time() - 7200
+    seed(w, read_at={t: _iso(two_hours_ago) for t in TOPICS.values()})
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.s3.fail_put_keys.add("state/checkpoint.json")
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
+    assert replay_of(w, "data_stream") == 0 and _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)
+    # The next invocation sees the same state and decides the same way.
+    w.s3.fail_put_keys.clear()
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
+    assert TOPICS["data_stream"] not in w.checkpoint()["replay_ids"]
+    assert time.time() - _read_at(w, "data_stream") < 60

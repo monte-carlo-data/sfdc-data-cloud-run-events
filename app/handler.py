@@ -49,6 +49,10 @@ HELD_MAX_AGE_MS = 24 * 3600 * 1000
 # A channel with no saved position is read from EARLIEST; events created before its anchor (the first
 # invocation that read it, minus this margin for clock skew) only move the position and build no runs.
 ANCHOR_MARGIN_MS = 60 * 1000
+# The time a channel was last read to its end (``read_at`` in the checkpoint) is saved again only once
+# it is this much older: otherwise every quiet invocation would write the checkpoint. A saved time that
+# is too old only makes an expired replay id look like a possible gap (see pubsub.QUIET_EXPIRY_MAX_SECONDS).
+READ_AT_REFRESH_SECONDS = 3600.0
 DEFAULT_TIMEOUT_SECONDS = 50.0  # when there is no Lambda context (local runs)
 SAFETY_SECONDS = 5.0  # finish this long before the Lambda timeout
 PUSH_RESERVE_SECONDS = 10.0  # stop reading this long before the hard deadline to push and save
@@ -213,6 +217,11 @@ class _Invocation:
         self.anchors: dict[str, int] = {
             t: int(a) for t, a in (checkpoint.get("anchors") or {}).items() if t in enabled and a is not None
         }
+        # Per channel: when it was last read to its end, as of the committed position (absent in
+        # checkpoints saved by earlier versions: an expired replay id is then reported as a gap).
+        self.read_at: dict[str, float] = {
+            t: ts for t, v in (checkpoint.get("read_at") or {}).items() if t in enabled and (ts := _ts(v)) is not None
+        }
         self.committed = _copy(self._state())  # the state the saved checkpoint stands for
         self.last_saved = _copy(self.committed) if checkpoint else None
         start_ms = int(time.time() * 1000)
@@ -315,6 +324,7 @@ class _Invocation:
             "oldest_unpushed_at": _iso(self.oldest_unpushed_at),
             "stalled_topics": dict(self.stalled_topics),
             "anchors": dict(self.anchors),
+            "read_at": {t: _iso(ts) for t, ts in self.read_at.items()},
         }
 
     def _save(self) -> bool:
@@ -617,7 +627,9 @@ class _Invocation:
         out: queue.Queue = queue.Queue()
         stub, close = self.pubsub_factory()
         self.readers = [
-            ChannelReader(stub, self.sfdc, ct, topic, self.replay_ids.get(topic), out, self.counters)
+            ChannelReader(
+                stub, self.sfdc, ct, topic, self.replay_ids.get(topic), out, self.counters, self.read_at.get(topic)
+            )
             for ct, topic in self.cfg.topics.items()
         ]
         try:
@@ -635,6 +647,8 @@ class _Invocation:
             if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
                 # Rejected and nothing read since: read everything retained next time, skipping none.
                 self.anchors[r.topic] = 0
+        if reason != "hard_deadline" and not self.stopped:
+            self._record_read_at()
         if any(r.resource_exhausted for r in self.readers):
             self.paused_until = time.time() + self.cfg.resource_exhausted_backoff_seconds
             if self.stopped and self.push_retry_at:
@@ -647,6 +661,21 @@ class _Invocation:
         if errors and self.summary["status"] == "ok":
             self.summary["status"] = "read_error"
             self.summary["read_errors"] = errors
+
+    def _record_read_at(self) -> None:
+        """Record when each channel read to its end without an error was subscribed.
+
+        Only for a pass that handled everything it read: then every event after the position about to be
+        saved was published after that subscription started. A read stopped by the budget or an error
+        proves nothing (unread events can be older). Saved with the positions only: a failed push keeps
+        the committed time with the committed positions.
+        """
+        for r in self.readers:
+            if not r.caught_up or r.error or r.resource_exhausted or r.subscribed_at is None:
+                continue
+            saved = self.read_at.get(r.topic)
+            if saved is None or not 0 <= r.subscribed_at - saved < READ_AT_REFRESH_SECONDS:
+                self.read_at[r.topic] = r.subscribed_at
 
     def _read_loop(self, out: queue.Queue, read_end: float) -> str:
         """Consume events until every reader has ended; return why reading stopped."""
@@ -681,7 +710,7 @@ class _Invocation:
                     and not r.cancelled
                     and r.drained(now, self.cfg.quiet_seconds, self.cfg.first_event_wait_seconds)
                 ):
-                    r.cancel()
+                    r.cancel_drained()
             if all(not r.is_alive() for r in self.readers) and out.empty():
                 return reason
 

@@ -519,6 +519,8 @@ has those events**. Salesforce keeps these events for about 72 hours. After a lo
 saved position has expired: the collector logs the gap, reads again every event Salesforce still
 keeps, and sends those runs; runs from before that are not recovered. A run that had already
 finished can then show as in progress again in Monte Carlo until its end event is read again.
+A channel with no events for longer than that also loses its saved position while the collector
+runs; that is logged as a warning and loses nothing (see [Troubleshooting](#troubleshooting)).
 
 **Emergency stop without a deployment:** `aws lambda put-function-concurrency --function-name mc-sfdc-run-events --reserved-concurrent-executions 0`
 blocks every invocation immediately (the throttles alarm will fire). To undo it, run the same
@@ -771,6 +773,18 @@ filter msg = "invocation summary" and ispresent(extra.summary.token_check)
 
 Runs that skipped the check have no `result`.
 
+**Expired positions.** Salesforce stops accepting a channel's saved position once it no longer
+keeps the events around it. The `invocation summary` line counts each one:
+
+| Counter under `extra.counters` | Meaning |
+|---|---|
+| `replay.expired_after_quiet` | The channel had no event for longer than Salesforce keeps events, and the collector had read it to its end within the last 48 hours: no event was missed (logged as a warning) |
+| `errors.replay_id_invalid` | The collector had not read the channel to its end within the last 48 hours (or doesn't know when it last did): events from before the oldest one Salesforce keeps may be missing (logged as an error) |
+
+In both cases the collector reads the channel again from the oldest event Salesforce keeps.
+`checkpoint.json` records, under `read_at`, when each channel was last read to its end; it is
+updated at most once an hour.
+
 ## Cost
 
 Approximate AWS list prices in us-east-1, per Salesforce org, before any free tier. Check current
@@ -865,7 +879,8 @@ with a `level` and a `msg`.
 | Errors alarm | The function failed in every 5-minute period for 15 minutes. The log line before the error says what failed. Nothing is lost while it fails: each run retries from the saved position |
 | Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
 | Throttles alarm | Invocations couldn't start because the previous one was still running (each waits up to 60 s, then is dropped), or the emergency stop is on. Occasional throttles are harmless; the next run catches up |
-| A log line about a gap in a channel | The saved position was older than Salesforce keeps events (about 72 hours; for example after a long pause or outage). The collector re-reads every event Salesforce still keeps; runs older than that are missing in Monte Carlo, and a finished run can show as in progress until its end event is read again |
+| `saved replay id expired after a quiet period` warning; `replay.expired_after_quiet` in the invocation summary | A channel had no event for longer than Salesforce keeps events (about 72 hours), which is common for Search Indexes and Data Graphs, so Salesforce no longer accepts its saved position. The collector had read that channel to its end within the last 48 hours, so every event after the position is still kept: no event was missed. The collector reads the channel from the oldest event Salesforce keeps and the next event is collected as usual. Nothing to do; it is logged once per quiet period and channel |
+| `saved replay id rejected (expired or invalid)` error ending in `(gap)`; `errors.replay_id_invalid` in the invocation summary | The saved position of a channel had expired and the collector had not read that channel to its end in the last 48 hours: after a pause or outage, or in the first run after upgrading from a version that didn't record when each channel was read. The collector re-reads every event Salesforce still keeps; runs older than that (about 72 hours) are missing in Monte Carlo, and a finished run can show as in progress until its end event is read again. If the last read was less than 72 hours before, nothing may have been lost: the collector reports a possible gap because it cannot tell |
 | `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. Runs read in the minutes before were delayed by a few minutes (see [The access token check](#the-access-token-check)). A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
 | `auth.token_rejected_pubsub` and `errors.pubsub_internal` in most runs, with `pubsub rejected a new access token` warnings | The Pub/Sub API refuses even a new token. Salesforce documents this error for sessions locked to the IP address they started from (Setup, Session Settings, *Lock sessions to the IP address from which they originated*): the function's outbound IP address can change between calls. Turn that setting off for the integration user's sessions, or ask Salesforce support. The collector keeps its position and logs in at most once every 5 minutes meanwhile |
 | `errors.token_check` in the invocation summary | The [access token check](#the-access-token-check) failed for a reason other than a rejected token (network, timeout, Salesforce error). The run reads with the token it has; repeated counts point to a network or Salesforce problem. A check that gets no answer (a 5xx error, a timeout, a network error) is made again in the next run, so while that lasts there is one token check a minute |
