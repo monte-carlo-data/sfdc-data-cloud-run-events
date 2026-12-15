@@ -10,6 +10,7 @@ CloudFormation or Terraform, and how to upgrade, pause, verify and troubleshoot 
 - [Create the two secrets](#create-the-two-secrets)
 - [Deploy with CloudFormation](#deploy-with-cloudformation)
 - [Deploy with Terraform](#deploy-with-terraform)
+- [Start paused and run once by hand](#start-paused-and-run-once-by-hand)
 - [Check that it works](#check-that-it-works)
 - [Upgrade to a new version](#upgrade-to-a-new-version)
 - [Pause and resume](#pause-and-resume)
@@ -56,7 +57,10 @@ from your Data Cloud data are read or sent.
 
 **Network:** the function runs outside any VPC and makes outbound HTTPS connections only, to your
 Salesforce My Domain, to `api.pubsub.salesforce.com` on port 7443, to the Monte Carlo ingestion
-endpoint, and to AWS services in the region (Secrets Manager, S3, CloudWatch Logs).
+endpoint, and to AWS services in the region (Secrets Manager, S3, CloudWatch Logs). The
+CloudFormation template and the Terraform module have no option to place the function in a VPC. If
+your AWS policy requires every Lambda function to run in a VPC, you can't deploy this version as it
+is.
 
 ## What gets created
 
@@ -95,23 +99,101 @@ its own prefix. Prefer the dedicated bucket the stack creates, or a bucket used 
    - **Read** on the platform events `DataStreamStatusEvent`, `MktDataTransformEvent` and
      `SearchIndexJobStatusEvent` (this is what lets the user subscribe to them).
    - Read access to Data Streams, Data Graphs and Search Indexes in Data Cloud (the same access
-     Monte Carlo's Data Cloud connection needs to list them).
-3. **A connected app (or External Client App) for the OAuth 2.0 JWT Bearer flow:**
-   - Enable OAuth, select **Use digital signatures** and upload the certificate of a key pair you
-     generate. The private key goes into the Salesforce secret below.
-   - OAuth scope: **Manage user data via APIs (`api`)**.
-   - Permitted users: **Admin approved users are pre-authorized**, and give the integration user's
-     profile or permission set access to the app.
+     Monte Carlo's Data Cloud connection needs to list them), in every dataspace whose jobs you
+     want runs for.
+
+   With these permissions, the user must be able to make the calls below. They are the only calls
+   the collector makes to Salesforce:
+
+   | Call | Used for |
+   |---|---|
+   | SOQL `SELECT Id, ExternalRecordIdentifier FROM DataStream` | The Data Stream list |
+   | SOQL `SELECT Id, DataGraphApiName FROM DataGraph` | The Data Graph list |
+   | REST `GET /services/data/v62.0/ssot/search-index` | The Search Index list |
+   | REST `GET /services/data/v62.0/` | The check that the access token is still accepted |
+   | Pub/Sub API `Subscribe` to `/event/DataStreamStatusEvent`, `/event/MktDataTransformEvent` and `/event/SearchIndexJobStatusEvent` | The job status events |
+
+   The quickest way to check the permissions is to [run the collector once by hand](#start-paused-and-run-once-by-hand)
+   before you start its schedule. A missing list permission shows as a `job list refresh failed`
+   error that names the job type. A missing event permission shows as `"status": "read_error"` in
+   the run's `invocation summary` line, with the channel and Salesforce's error under
+   `read_errors`.
+3. **A connected app (or External Client App)** for the integration user to log in with. The
+   collector supports two OAuth 2.0 flows. The rest of this guide uses JWT Bearer:
+   - **JWT Bearer:** enable the JWT Bearer flow, select **Use digital signatures** and upload the
+     certificate of a key pair you generate. The private key goes into the Salesforce secret
+     below. Set **Permitted users** to **Admin approved users are pre-authorized**, and give the
+     integration user's profile or permission set access to the app.
+   - **Client credentials:** enable the client credentials flow and set the integration user as
+     the app's run-as (execution) user. Note the **consumer secret** too. The access token
+     belongs to that user, so the permission set above goes to that user.
+   - OAuth scopes: **Manage user data via APIs (`api`)** and **Perform requests at any time
+     (`refresh_token`, `offline_access`)**. Salesforce doesn't issue JWT Bearer tokens without
+     the second scope, even though the collector never uses a refresh token.
    - Note the **consumer key** (client id).
 
 ### Monte Carlo
 
+- A **Salesforce Data Cloud connection with ETL job collection enabled**. The collector adds runs
+  to the jobs Monte Carlo already lists for that connection.
 - A **Monte Carlo ingestion key** (an API key with the Ingestion scope) for your Salesforce Data
   Cloud integration. Your Monte Carlo contact can help you create it.
-- The **UUID of the Salesforce Data Cloud integration** in Monte Carlo, shown on the integration's
-  page.
+- The **UUID of the connection's ETL container** in Monte Carlo: the Salesforce Data Cloud ETL
+  container Monte Carlo creates when you enable ETL job collection on the connection. See
+  [Find the ETL container UUID](#find-the-etl-container-uuid). It is **not** the UUID shown on the
+  integration's page in Monte Carlo.
 - The **ingestion endpoint** for your Monte Carlo instance, if it isn't the default
   `https://integrations.getmontecarlo.com`.
+
+#### Find the ETL container UUID
+
+The collector sends every run with this UUID (`MonteCarloEtlContainerUuid` /
+`monte_carlo_etl_container_uuid`), and Monte Carlo files the runs under the ETL container it names.
+The UUID shown on the integration's page (its **Resource ID**) is the integration's own UUID, a
+different identifier. **With a wrong UUID, Monte Carlo accepts every push but ignores the runs**: the
+collector logs no error, the push-stalled alarm stays quiet, and no runs ever appear in Monte Carlo.
+
+The Monte Carlo UI doesn't show the ETL container UUID. Get it from the Monte Carlo API with the
+`getEtlContainers` query. It needs a Monte Carlo **API key** whose user can view integrations. The
+ingestion key above is refused for this query.
+
+```bash
+curl -s https://api.getmontecarlo.com/graphql \
+  -H "x-mcd-id: <API key id>" -H "x-mcd-token: <API key secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "query { getEtlContainers { uuid name type connections { uuid warehouse { uuid name } } } }"}' \
+  | jq '.data.getEtlContainers[] | select(.type == "SALESFORCE_DATA_CLOUD")'
+```
+
+Or with the Monte Carlo Python SDK (`pip install pycarlo`), which reads the API key from the
+`MCD_DEFAULT_API_ID` and `MCD_DEFAULT_API_TOKEN` environment variables or from
+`~/.mcd/profiles.ini`:
+
+```python
+from pycarlo.core import Client
+
+QUERY = """
+query {
+  getEtlContainers {
+    uuid
+    name
+    type
+    connections { uuid warehouse { uuid name } }
+  }
+}
+"""
+
+for container in Client()(QUERY).get_etl_containers:
+    if container.type == "SALESFORCE_DATA_CLOUD":
+        for connection in container.connections:
+            print(container.uuid, container.name, "| integration:", connection.warehouse.name, connection.warehouse.uuid)
+```
+
+Take the `uuid` of the container whose `type` is `SALESFORCE_DATA_CLOUD`. If you see none, ETL job
+collection isn't enabled on the connection yet. If you see several (one per Salesforce Data Cloud
+connection with ETL job collection), pick the one whose `connections[].warehouse.uuid` is the UUID
+shown on the page of the integration for this Salesforce org (`warehouse.name` is the integration's
+name). Deploy one collector per org, each with its own container's UUID.
 
 ### AWS
 
@@ -122,6 +204,22 @@ its own prefix. Prefer the dedicated bucket the stack creates, or a bucket used 
   (100 on most accounts). If other functions already reserve most of the quota, or the account
   still has a low starting quota, request a higher Lambda concurrency quota first.
 - For CloudFormation: an S3 bucket in the same region to upload the deployment zip to.
+- **Permissions for whoever deploys** (the user or role that runs CloudFormation or Terraform).
+  It creates, updates, tags and deletes the resources in [What gets created](#what-gets-created),
+  so it needs:
+
+  | Service | What for |
+  |---|---|
+  | CloudFormation | Create and update the stack through change sets (`aws cloudformation deploy`), with `CAPABILITY_IAM`. Not needed for Terraform |
+  | IAM | Create, tag and delete the two roles and their inline policies; `iam:PassRole` on both roles (to Lambda and to EventBridge Scheduler). With `MonteCarloAgentRoleName`, also `iam:PutRolePolicy`, `iam:GetRolePolicy` and `iam:DeleteRolePolicy` on the agent's role |
+  | Lambda | Create, update, tag and delete the function, including `lambda:PutFunctionConcurrency` / `lambda:DeleteFunctionConcurrency` and `lambda:PutFunctionEventInvokeConfig` / `lambda:DeleteFunctionEventInvokeConfig` |
+  | EventBridge Scheduler | Create, update, tag and delete the schedule |
+  | S3 | Create the state bucket and set its encryption, versioning, lifecycle, ownership controls, public access block and bucket policy (not needed with an existing bucket). For CloudFormation, also `s3:GetObject` on the uploaded zip |
+  | CloudWatch Logs | Create the log group, set its retention, create the metric filter |
+  | CloudWatch | Create and delete the three alarms |
+  | Secrets Manager | Only to create the two secrets and read their ARNs ([Create the two secrets](#create-the-two-secrets)). The deployment itself doesn't read them |
+
+  Terraform also reads every resource it manages on each plan, and calls `sts:GetCallerIdentity`.
 
 ## Create the two secrets
 
@@ -155,6 +253,20 @@ aws secretsmanager create-secret --name mc/sfdc-run-events/salesforce \
 rm salesforce-secret.json
 ```
 
+**Salesforce (client credentials),** instead of the above if your app uses the client credentials
+flow: replace `username` and `private_key` with the app's consumer secret. The token request then
+goes to your My Domain, and `SalesforceLoginUrl` / `salesforce_login_url` is not used.
+
+```json
+{
+  "connect_args": {
+    "domain": "yourcompany.my.salesforce.com",
+    "client_id": "<consumer key of the app>",
+    "client_secret": "<consumer secret of the app>"
+  }
+}
+```
+
 **Monte Carlo ingestion key:**
 
 ```json
@@ -186,7 +298,7 @@ has the template (`sfdc-run-events.yaml`) and one zip per architecture. CloudFor
 deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy the zip there first.
 
 ```bash
-VERSION=0.2.0
+VERSION=0.2.1
 ARCH=arm64            # or x86_64
 BUCKET=<a bucket of yours in the target region>
 BASE=https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v$VERSION
@@ -212,8 +324,12 @@ aws cloudformation deploy \
     Architecture=$ARCH \
     SalesforceSecretArn=<salesforce secret ARN> \
     MonteCarloSecretArn=<monte carlo secret ARN> \
-    MonteCarloEtlContainerUuid=<integration UUID>
+    MonteCarloEtlContainerUuid=<etl-container-uuid>
 ```
+
+`<etl-container-uuid>` is the UUID from [Find the ETL container UUID](#find-the-etl-container-uuid),
+not the UUID shown on the integration's page. To check the credentials before the schedule starts,
+add `ScheduleState=DISABLED` and see [Start paused and run once by hand](#start-paused-and-run-once-by-hand).
 
 For a Salesforce sandbox add `SalesforceLoginUrl=https://test.salesforce.com`. The zip is expected
 at `sfdc-run-events-<PackageVersion>-<Architecture>.zip` at the root of the bucket; if you put it
@@ -240,16 +356,17 @@ provider "aws" {
 }
 
 module "sfdc_run_events" {
-  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.2.0"
+  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.2.1"
 
-  package_version = "0.2.0"
+  package_version = "0.2.1"
   architecture    = "arm64"
-  package_sha256  = "<contents of sfdc-run-events-0.2.0-arm64.zip.sha256, first field>"
+  package_sha256  = "<contents of sfdc-run-events-0.2.1-arm64.zip.sha256, first field>"
 
   salesforce_secret_arn          = "<salesforce secret ARN>"
   monte_carlo_secret_arn         = "<monte carlo secret ARN>"
-  monte_carlo_etl_container_uuid = "<integration UUID>"
+  monte_carlo_etl_container_uuid = "<etl-container-uuid>" # see "Find the ETL container UUID"
   # salesforce_login_url         = "https://test.salesforce.com"  # for a sandbox
+  # schedule_enabled             = false  # to run it once by hand before the schedule starts
 }
 ```
 
@@ -266,7 +383,7 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
 `package_sha256`, the module checks the file against it.
 
 ```hcl
-  package_path   = "${path.root}/sfdc-run-events-0.2.0-arm64.zip"
+  package_path   = "${path.root}/sfdc-run-events-0.2.1-arm64.zip"
   package_sha256 = "<expected SHA-256>"
 ```
 
@@ -278,18 +395,58 @@ the zip in a pipeline step that runs before both and set `package_path` instead.
 `package_url` lets you download from another HTTPS location, such as an internal mirror; the
 checksum check still applies.
 
+## Start paused and run once by hand
+
+To check the credentials, permissions and network before the schedule starts, deploy with the
+schedule disabled, run the function once yourself, then enable the schedule.
+
+1. Deploy with `ScheduleState=DISABLED` (CloudFormation) or `schedule_enabled = false` (Terraform).
+   Everything is created, but nothing runs.
+2. Run it once and read the result, which is the run's summary:
+
+   ```bash
+   aws lambda invoke --function-name mc-sfdc-run-events summary.json && cat summary.json
+   aws logs tail /montecarlo/sfdc-run-events --since 5m
+   ```
+
+   `"status": "ok"` means it logged in to Salesforce and read the three channels, and
+   `"refresh": "refreshed"` means it loaded the three job lists (`failed` or `skipped_limit` if
+   not). If the command reports a `FunctionError` (for example a failed login), or either value is
+   anything else, the log lines say what failed; see [Troubleshooting](#troubleshooting).
+3. Enable the schedule: deploy again with `ScheduleState=ENABLED` / `schedule_enabled = true`.
+
+The first run saves the collector's starting point in each channel, so runs that happen between that run
+and enabling the schedule are still sent, as long as you enable it within about 72 hours (see
+[Pause and resume](#pause-and-resume)).
+
 ## Check that it works
 
 Within a couple of minutes of deploying:
 
 ```bash
-aws logs tail /montecarlo/sfdc-run-events --follow
+aws logs tail /montecarlo/sfdc-run-events --follow --filter-pattern '"invocation summary"'
 ```
 
-You should see one line per run with counts of events read and runs sent, and no errors. Runs
-appear in Monte Carlo on each job's page as Data Cloud jobs run. On its first run the collector
-reads the event history Salesforce still keeps (about 72 hours) only to find its position: runs
-that ended before the deployment are not sent, so Monte Carlo shows runs from the deployment on.
+Each run writes several JSON log lines (for example one `subscribed` line per channel, and
+`pushed runs` when it sends runs), plus Lambda's own `START`, `END` and `REPORT` lines. The line to
+look at is the last one of each run, `invocation summary`, once a minute: its `extra.summary.status`
+should be `ok`, and `extra.counters` counts the events read and runs sent. About every 15 minutes,
+`extra.summary.refresh` is `refreshed`. In CloudWatch Logs Insights:
+
+```
+filter msg = "invocation summary"
+| fields @timestamp, extra.summary.status, extra.summary.refresh, extra.summary.read, extra.summary.runs_pushed
+| sort @timestamp desc | limit 20
+```
+
+`filter msg = "job index refreshed"` shows how many Data Streams, Data Graphs and Search Indexes the
+collector found. Runs appear in Monte Carlo on each job's page as Data Cloud jobs run. On its first
+run the collector reads the event history Salesforce still keeps (about 72 hours) only to find its
+position: runs that ended before the deployment are not sent, so Monte Carlo shows runs from the
+deployment on.
+
+If runs are sent (`runs_pushed` above 0) but none appear in Monte Carlo after a few minutes, check
+the ETL container UUID first (see [Find the ETL container UUID](#find-the-etl-container-uuid)).
 
 ## Upgrade to a new version
 
@@ -323,11 +480,17 @@ the new release, then `terraform init -upgrade` and `terraform apply`.
 Use the template or module and the zip of the same release: the alarms read the log lines of
 that version, so mixing releases can leave an alarm that never fires.
 
-**Rolling back** is the same procedure with the previous version.
+**Rolling back** is the same procedure with the previous version. Before you upgrade, keep the
+previous version's template (or module `?ref=`) and leave its zip in your bucket under its key, so
+you can deploy them again. 0.2.0 and 0.2.1 save the same state format (`"version": 1` in
+`checkpoint.json`), so either can continue from the state the other saved.
 
 ## Pause and resume
 
 Pausing stops the schedule; nothing runs and nothing is read from Salesforce.
+
+Keep the template file of the version you deployed: the CloudFormation commands below deploy the
+template you give them, so pausing with a newer template file would also upgrade the stack.
 
 - CloudFormation: `aws cloudformation deploy --stack-name mc-sfdc-run-events --template-file sfdc-run-events.yaml --capabilities CAPABILITY_IAM --parameter-overrides ScheduleState=DISABLED`
 - Terraform: set `schedule_enabled = false` and apply.
@@ -350,11 +513,35 @@ Every release zip has a `.sha256` file next to it, and a build provenance attest
 GitHub Actions.
 
 ```bash
-sha256sum -c sfdc-run-events-0.2.0-arm64.zip.sha256        # Linux
-shasum -a 256 -c sfdc-run-events-0.2.0-arm64.zip.sha256    # macOS
+sha256sum -c sfdc-run-events-0.2.1-arm64.zip.sha256        # Linux
+shasum -a 256 -c sfdc-run-events-0.2.1-arm64.zip.sha256    # macOS
 
-# Proves the zip was built by this repository's release workflow (needs the GitHub CLI):
-gh attestation verify sfdc-run-events-0.2.0-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
+# Proves the zip was built by this repository's release workflow:
+gh attestation verify sfdc-run-events-0.2.1-arm64.zip \
+  --repo monte-carlo-data/sfdc-data-cloud-run-events \
+  --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
+```
+
+`gh attestation verify` needs the [GitHub CLI](https://cli.github.com/) 2.97.0 or later: older
+versions don't match `--signer-workflow` strictly. `--signer-workflow` checks that the attestation
+was made by the release workflow, not only by some workflow of the repository. A successful check
+exits with status 0.
+
+The command downloads the attestation from `api.github.com` and the Sigstore trust root from
+`*.sigstore.dev` (for example `tuf-repo-cdn.sigstore.dev`), so it needs outbound HTTPS to both.
+Without it, it fails with an error such as `failed to create TUF client`. If your network blocks
+those hosts, download both files on a machine that can reach them and verify offline:
+
+```bash
+# On a connected machine: writes sha256:<digest of the zip>.jsonl, and the trust root
+gh attestation download sfdc-run-events-0.2.1-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
+gh attestation trusted-root > trusted_root.jsonl
+
+# On the offline machine, with the zip and both files
+gh attestation verify sfdc-run-events-0.2.1-arm64.zip \
+  --repo monte-carlo-data/sfdc-data-cloud-run-events \
+  --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml \
+  --bundle "sha256:<digest of the zip>.jsonl" --custom-trusted-root trusted_root.jsonl
 ```
 
 To check what is deployed, compare the function's code hash with the zip. Lambda reports the
@@ -362,7 +549,7 @@ SHA-256 in base64:
 
 ```bash
 aws lambda get-function-configuration --function-name mc-sfdc-run-events --query CodeSha256 --output text
-openssl dgst -sha256 -binary sfdc-run-events-0.2.0-arm64.zip | base64
+openssl dgst -sha256 -binary sfdc-run-events-0.2.1-arm64.zip | base64
 ```
 
 ## Build your own zip
@@ -373,9 +560,9 @@ what runs in your account. You need Python 3.12, `git` and access to PyPI.
 ```bash
 git clone https://github.com/monte-carlo-data/sfdc-data-cloud-run-events.git
 cd sfdc-data-cloud-run-events
-git checkout v0.2.0
+git checkout v0.2.1
 scripts/build.sh            # or: scripts/build.sh arm64
-ls dist/                    # sfdc-run-events-0.2.0-arm64.zip, ...-x86_64.zip and their .sha256 files
+ls dist/                    # sfdc-run-events-0.2.1-arm64.zip, ...-x86_64.zip and their .sha256 files
 ```
 
 Deploy it like a release zip: copy it to your bucket for CloudFormation, or set `package_path` for
@@ -431,14 +618,52 @@ Per org, with the default settings:
 | What | How much |
 |---|---|
 | Pub/Sub API subscriptions | 3 channels, connected for a few seconds at the start of each minute's run |
-| Events received | One per job status change in Data Cloud (plus a re-delivery if Monte Carlo was unreachable). Events are never replayed from the beginning of the stream |
-| REST API calls | 3 list queries every 15 minutes (Data Streams and Data Graphs with SOQL, Search Indexes with the Data Cloud REST API), plus one light call a minute that checks the access token is still accepted before reading (skipped in the minutes that already made a call): about 1,700 calls a day in all. No per-job calls |
-| Logins | One OAuth token request when a new function instance starts; the token is reused while the instance stays warm, and replaced as soon as Salesforce stops accepting it |
+| Events received | One per job status change in Data Cloud, plus a re-delivery if Monte Carlo was unreachable. On its first run, a channel reads every event Salesforce still keeps (about 72 hours), but only events from that run on (less a minute for clock differences) become runs. After Salesforce rejects a saved position (for example after a pause longer than about 72 hours), the channel reads every retained event again and sends them all as runs |
+| REST API calls | 3 list queries every 15 minutes (Data Streams and Data Graphs with SOQL, Search Indexes with the Data Cloud REST API), plus one light call a minute that checks the access token is still accepted before reading (skipped in the minutes that already made a call): about 1,700 calls a day in all when each list fits on one page. No per-job calls |
+| Logins | One OAuth token request when a new function instance starts (AWS replaces instances every few hours), and one more each time Salesforce stops accepting the token, for example when the session reaches the session timeout of the integration user or the app, or is ended elsewhere. Otherwise the token is reused while the instance stays warm. A short session timeout means more logins, and each also costs one retried call |
+
+**Lists longer than one page.** A SOQL list returns up to 2,000 records per page, and the Search
+Index list one page per call, with the page size Salesforce chooses. Each extra page is one more
+call at every refresh:
+
+    REST calls a day ≈ 1,440 + R × (P − 1) + retried calls
+
+- `R` is the number of list refreshes a day: at most 86,400 / `JobRefreshSeconds`, so 96 with the
+  default 900 seconds.
+- `P` is the number of pages the three lists take together at each refresh: 3 when each fits on one
+  page. For example, 5,000 Data Streams take 3 pages, so with one page each of Data Graphs and
+  Search Indexes, `P` is 5 and the total is about 1,440 + 96 × 4 = 1,824 calls a day.
+- Retried calls: one for each call that Salesforce refused with an expired or revoked token and the
+  collector made again after logging in.
+
+**Platform event allocation.** Check with Salesforce whether deliveries of the three standard
+events count against your org's platform event delivery allocation. The collector receives each
+event once (again only after a failed push or a rejected position, as above). Salesforce reports
+its own count in `GET /services/data/v62.0/limits` (`DailyDeliveredPlatformEvents`) and in the
+`PlatformEventUsageMetric` object.
 
 If Salesforce answers `REQUEST_LIMIT_EXCEEDED`, the collector skips that list refresh and keeps the
 previous list. If the Pub/Sub API answers `RESOURCE_EXHAUSTED`, it stops reading for 15 minutes.
-Every run logs one `invocation summary` line with its REST calls, logins, events and runs sent;
-sum them over a day (for example with CloudWatch Logs Insights) for daily totals.
+
+**Measuring it.** Every run logs one `invocation summary` line. Its `extra.counters.rest_calls`
+counts requests by endpoint: `token_check`, `soql_DataStream`, `soql_DataGraph` and
+`ssot_search_index` are Salesforce REST calls, but `oauth_token` is a login (also counted in
+`extra.counters.logins`) and `mc_push` is a request to Monte Carlo, not to Salesforce. A call
+retried after a rejected token counts twice, once per attempt. Absent keys mean 0. Daily totals in
+CloudWatch Logs Insights:
+
+```
+filter msg = "invocation summary"
+| fields coalesce(extra.counters.rest_calls.token_check, 0) + coalesce(extra.counters.rest_calls.soql_DataStream, 0)
+         + coalesce(extra.counters.rest_calls.soql_DataGraph, 0) + coalesce(extra.counters.rest_calls.ssot_search_index, 0) as sf_rest,
+         coalesce(extra.counters.logins, 0) as login_count,
+         coalesce(extra.counters.rest_calls.mc_push, 0) as mc_push
+| stats sum(sf_rest) as salesforce_rest_calls, sum(login_count) as logins, sum(mc_push) as monte_carlo_requests by bin(1d) as day
+| sort day asc
+```
+
+If several collectors share the log group, add `| filter extra.lambda_function = "<function name>"`
+after the first line.
 
 ## Cost
 
@@ -488,9 +713,14 @@ If it already lists other groups, append this one after a comma. Set it the way 
 agent (its CloudFormation stack, its Terraform module, or the Lambda console), so a later agent
 update doesn't drop it. The collector's stack prints the name as the `LogGroupName` output
 (Terraform: `log_group_name`). The collector never changes the agent's configuration itself.
-Without this variable the agent refuses the request with a 403 and the message
-`<source> logs are not enabled on this agent: add <log group> to MCD_ALLOWED_LOG_GROUPS`; without
-the role policy, reading the group fails with an AWS access denied error.
+If reading the logs fails, the error says which part is missing:
+
+| Error | What to do |
+|---|---|
+| `sfdc-run-events logs are not enabled on this agent: add /montecarlo/sfdc-run-events to MCD_ALLOWED_LOG_GROUPS` | Add the log group to `MCD_ALLOWED_LOG_GROUPS` on the agent, as above |
+| `sfdc-run-events is not deployed, or the agent role cannot read the sfdc-run-events log group: set the agent role on the collector stack` | Deploy the collector's stack with the agent's role name (`MonteCarloAgentRoleName` / `monte_carlo_agent_role_name`) |
+| `sfdc-run-events is not deployed: its log group was not found in the agent's account and region` | The collector isn't deployed in the agent's account and region |
+| `agent too old to read sfdc-run-events logs; upgrade the agent` | Upgrade the Monte Carlo agent |
 
 It gives no write access and nothing outside the log group. The logs hold job names, run statuses,
 counts and error messages; the collector never logs credentials. Leave the parameter empty (the default) to
@@ -522,6 +752,7 @@ with a `level` and a `msg`.
 | `AccessDeniedException` reading a secret | Wrong ARN, the secret is in another region, or it uses a customer managed KMS key that wasn't passed as `SecretsKmsKeyArn` |
 | `AccessDenied` from S3 | With an existing bucket: its policy or default KMS encryption blocks the function. Allow the function's role, or use a bucket created by the stack |
 | `401` or `403` from Monte Carlo | The ingestion key in the Monte Carlo secret is wrong, revoked or doesn't have the Ingestion scope |
+| Runs are sent (`runs_pushed` above 0, no `push_failed`) but none appear in Monte Carlo | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` is not the UUID of the connection's ETL container, often because the UUID on the integration's page was used. Monte Carlo accepts the pushes and ignores the runs, so the collector reports no error. Get the right UUID ([Find the ETL container UUID](#find-the-etl-container-uuid)) and deploy again with it. Runs sent with the wrong UUID are not recovered. Also check that the jobs are listed in Monte Carlo: runs for jobs it doesn't list are ignored too |
 | Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does) |
 | Errors alarm | The function failed in every 5-minute period for 15 minutes. The log line before the error says what failed. Nothing is lost while it fails: each run retries from the saved position |
 | Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
@@ -530,6 +761,7 @@ with a `level` and a `msg`.
 | `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
 | `errors.token_check` in the invocation summary | The token check before reading failed for a reason other than a rejected token (network, timeout, Salesforce error). The run reads with the token it has; repeated counts point to a network or Salesforce problem |
 | `errors.event_processing` in the invocation summary | An event couldn't be turned into a run (for example a malformed or unexpected payload). The collector skips that event and goes on with the rest, so that run may be missing or stay in progress in Monte Carlo. The ERROR line `could not build runs from an event; skipping it` names the channel, the event's replay id and the error type (not the event's content); send it to Monte Carlo support. The errors alarm doesn't fire for this, because the invocation still succeeds |
+| `"status": "read_error"` in the invocation summary, with a `subscription ended with an error` warning; counters such as `errors.pubsub_unavailable` | Reading a channel ended with an error: `read_errors` names the channel and the gRPC status Salesforce returned (for example `UNAVAILABLE`, when the Pub/Sub API is briefly unavailable). The channel keeps its saved position and the next run reads it again, so an occasional one is harmless. If it repeats in every run, check outbound access to `api.pubsub.salesforce.com` on port 7443, and, for `PERMISSION_DENIED`, the integration user's Read access to the platform events |
 | `errors.unknown_status` in the invocation summary, with a `unknown run status` warning | Salesforce sent a run status this version doesn't know. The run is kept as in progress and the warning names the job and the status; upgrade the collector or tell Monte Carlo support |
 | Runs for a new Data Stream don't appear | New jobs are picked up at the next list refresh (15 minutes); events for them are held until then |
 
@@ -545,10 +777,10 @@ with a `level` and a `msg`.
 | — | `package_path` | — | Local zip; skips the download |
 | `Architecture` | `architecture` | `arm64` | `arm64` or `x86_64`; must match the zip |
 | `SalesforceSecretArn` | `salesforce_secret_arn` | required | Salesforce secret |
-| `SalesforceLoginUrl` | `salesforce_login_url` | `https://login.salesforce.com` | `https://test.salesforce.com` for a sandbox |
+| `SalesforceLoginUrl` | `salesforce_login_url` | `https://login.salesforce.com` | `https://test.salesforce.com` for a sandbox (JWT Bearer only) |
 | `MonteCarloSecretArn` | `monte_carlo_secret_arn` | required | Monte Carlo ingestion key secret |
 | `SecretsKmsKeyArn` | `secrets_kms_key_arn` | — | Customer managed KMS key of the secrets |
-| `MonteCarloEtlContainerUuid` | `monte_carlo_etl_container_uuid` | required | Salesforce Data Cloud integration in Monte Carlo |
+| `MonteCarloEtlContainerUuid` | `monte_carlo_etl_container_uuid` | required | UUID of the Salesforce Data Cloud connection's ETL container in Monte Carlo, not the UUID on the integration's page ([how to find it](#find-the-etl-container-uuid)) |
 | `MonteCarloIngestEndpoint` | `monte_carlo_ingest_endpoint` | `https://integrations.getmontecarlo.com` | Monte Carlo ingestion endpoint |
 | `FunctionName` | `function_name` | `mc-sfdc-run-events` | Function, schedule and alarm names |
 | `ScheduleState` | `schedule_enabled` | `ENABLED` / `true` | Pause or resume |

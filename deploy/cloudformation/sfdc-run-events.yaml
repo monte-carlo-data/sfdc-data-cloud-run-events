@@ -35,7 +35,7 @@ Parameters:
       for every version: CloudFormation only updates the function when the key changes.
   PackageVersion:
     Type: String
-    Default: 0.2.0
+    Default: 0.2.1
     Description: Release version. Only used to build the default PackageS3Key.
     AllowedPattern: '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$'
   Architecture:
@@ -46,7 +46,9 @@ Parameters:
 
   SalesforceSecretArn:
     Type: String
-    Description: Full ARN of the Secrets Manager secret with the Salesforce JWT Bearer credentials.
+    Description: >-
+      Full ARN of the Secrets Manager secret with the Salesforce credentials (JWT Bearer or client
+      credentials).
     AllowedPattern: '^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+-[A-Za-z0-9]{6}$'
     ConstraintDescription: must be the full secret ARN, including the 6-character suffix.
   SalesforceLoginUrl:
@@ -55,6 +57,7 @@ Parameters:
     AllowedValues: [https://login.salesforce.com, https://test.salesforce.com]
     Description: >-
       Salesforce login server the JWT is issued for. Use https://test.salesforce.com for a sandbox.
+      Not used with client credentials.
   MonteCarloSecretArn:
     Type: String
     Description: Full ARN of the Secrets Manager secret with the Monte Carlo ingestion key.
@@ -69,7 +72,11 @@ Parameters:
 
   MonteCarloEtlContainerUuid:
     Type: String
-    Description: UUID of the Salesforce Data Cloud integration in Monte Carlo.
+    Description: >-
+      UUID of the Salesforce Data Cloud connection's ETL container in Monte Carlo: the uuid of the
+      container with type SALESFORCE_DATA_CLOUD returned by the getEtlContainers API query (see
+      "Find the ETL container UUID" in docs/deployment.md). Not the UUID shown on the integration's
+      page: with that value Monte Carlo accepts the pushes but ignores every run.
     AllowedPattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
   MonteCarloIngestEndpoint:
     Type: String

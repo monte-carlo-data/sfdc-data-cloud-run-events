@@ -49,10 +49,10 @@ The deployment templates set these environment variables on the function:
 
 | Variable | Set from | Meaning |
 |---|---|---|
-| `SFDC_SECRET_ARN` | `SalesforceSecretArn` / `salesforce_secret_arn` | Secret with the Salesforce JWT Bearer credentials |
-| `SFDC_JWT_AUDIENCE` | `SalesforceLoginUrl` / `salesforce_login_url` | `https://login.salesforce.com`, or `https://test.salesforce.com` for a sandbox |
+| `SFDC_SECRET_ARN` | `SalesforceSecretArn` / `salesforce_secret_arn` | Secret with the Salesforce credentials (JWT Bearer or client credentials) |
+| `SFDC_JWT_AUDIENCE` | `SalesforceLoginUrl` / `salesforce_login_url` | `https://login.salesforce.com`, or `https://test.salesforce.com` for a sandbox (JWT Bearer only) |
 | `MC_SECRET_ARN` | `MonteCarloSecretArn` / `monte_carlo_secret_arn` | Secret with the Monte Carlo ingestion key |
-| `MC_ETL_CONTAINER_UUID` | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` | Salesforce Data Cloud integration in Monte Carlo |
+| `MC_ETL_CONTAINER_UUID` | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` | UUID of the Salesforce Data Cloud connection's ETL container in Monte Carlo, sent as `resource.uuid` with every push; not the UUID on the integration's page (see [Find the ETL container UUID](docs/deployment.md#find-the-etl-container-uuid)) |
 | `MC_INGEST_ENDPOINT` | `MonteCarloIngestEndpoint` / `monte_carlo_ingest_endpoint` | Monte Carlo ingestion endpoint (must be `https://`) |
 | `STATE_S3_URI` | state bucket and `StatePrefix` / `state_prefix` | `s3://<bucket>/<prefix>` where the state objects live (the prefix already ends in `/`) |
 | `JOB_REFRESH_SECONDS` | `JobRefreshSeconds` / `job_refresh_seconds` | Job list refresh interval |
