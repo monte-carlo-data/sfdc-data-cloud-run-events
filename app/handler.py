@@ -655,7 +655,7 @@ class _Invocation:
             if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
                 # Rejected and nothing read since: read everything retained next time, skipping none.
                 self.anchors[r.topic] = 0
-        if reason != "hard_deadline" and not self.stopped:
+        if reason != "hard_deadline":  # once stopped, only the committed state is written again
             self._record_read_at()
         if any(r.resource_exhausted for r in self.readers):
             self.paused_until = time.time() + self.cfg.resource_exhausted_backoff_seconds
@@ -671,21 +671,24 @@ class _Invocation:
             self.summary["read_errors"] = errors
 
     def _record_read_at(self) -> None:
-        """Record when each channel read to its end without an error was subscribed.
+        """Record when each channel read to its end was subscribed.
 
         Only for a pass that handled everything it read: then every event after the position about to be
         saved was published after that subscription started. Saved with the positions only: a failed
-        push keeps the committed time with the committed positions.
+        push keeps the committed time with the committed positions. A reader the handler stopped as read
+        to its end ended without an error (a cancelled call ends quietly).
 
-        A read stopped by the budget after receiving something drops the time: the position may be inside
-        a backlog of older events (also after a read from EARLIEST that only looked complete). One that
-        received nothing keeps it unchanged (a busy channel can use up the budget before a quiet one is
-        found drained). A read that receives nothing on a
-        saved position only refreshes a time younger than ``CONTINUOUS_READ_SECONDS``; any other time
-        changes only on a read that proves its position (``ChannelReader.position_proven``).
+        A read that stopped before its end after receiving something (budget, error, RESOURCE_EXHAUSTED)
+        drops the time: the position may be inside a backlog of older events. One that received nothing
+        keeps it unchanged (a busy channel can use up the budget before a quiet one is found drained).
+        A read that receives nothing only refreshes a time younger than ``CONTINUOUS_READ_SECONDS``; any
+        other time changes only on a read that proves its position (``ChannelReader.position_proven``).
+        All channels that may be refreshed are refreshed together, once one is due: one write an hour.
         """
+        eligible: list = []
+        due = False
         for r in self.readers:
-            if r.error or r.resource_exhausted or r.subscribed_at is None:
+            if r.subscribed_at is None:
                 continue
             if not r.caught_up:
                 if r.received_any:
@@ -696,7 +699,10 @@ class _Invocation:
             running = age is not None and 0 <= age < CONTINUOUS_READ_SECONDS
             if not running and not r.position_proven:
                 continue  # keep the time from before a pause (or none) until the position is proven
-            if age is None or not 0 <= age < READ_AT_REFRESH_SECONDS:
+            eligible.append(r)
+            due = due or age is None or not 0 <= age < READ_AT_REFRESH_SECONDS
+        if due:
+            for r in eligible:
                 self.read_at[r.topic] = r.subscribed_at
 
     def _read_loop(self, out: queue.Queue, read_end: float) -> str:

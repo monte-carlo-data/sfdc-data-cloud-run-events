@@ -783,12 +783,12 @@ keeps the events around it. The `invocation summary` line counts each one:
 
 In both cases the collector reads the channel again from the oldest event Salesforce keeps.
 `checkpoint.json` records, under `read_at`, when each channel was last read to its end; it is
-updated at most once an hour, and dropped when a read stops before reaching the channel's end. A
-read that receives nothing only keeps the time fresh while the collector runs. After a pause of more
-than about 2 hours, or an upgrade from a version without `read_at`, the time moves again only with
-the channel's next event or keep-alive, or a read from the oldest event Salesforce keeps (after an
-expired position, or with no position); so a channel that stays quiet for another 48 hours can log
-one `errors.replay_id_invalid` error although nothing was lost.
+updated at most once an hour, and dropped when a read receives events but stops before reaching the
+channel's end (for example at the end of the read budget). A read that receives nothing only keeps the
+time fresh while the collector runs. After more than about an hour without that (a pause, or pushes or
+checkpoint saves failing that long), or after an upgrade from a version without `read_at`, the time
+moves again only with the channel's next event or keep-alive; so a channel that stays quiet for another
+48 hours can log one `errors.replay_id_invalid` error although nothing was lost.
 
 ## Cost
 

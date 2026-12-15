@@ -125,7 +125,6 @@ class ChannelReader(threading.Thread):
         self.last_activity: float | None = None
         self.received_any = False
         self.subscribed_at: float | None = None  # epoch seconds of the current subscription
-        self.from_position = False  # the current subscription started from a saved replay id
         # Outcome, read by the handler after the thread ends.
         self.caught_up = False  # stopped by the handler because the channel was read to its end
         self.replay_reset = False  # the saved replay id was rejected; it must not be reused
@@ -145,13 +144,14 @@ class ChannelReader(threading.Thread):
 
     @property
     def position_proven(self) -> bool:
-        """True when the current subscription shows its starting position was still valid.
+        """True when the current subscription received something (events or a keep-alive).
 
-        From EARLIEST there is no position to lose. From a saved replay id, any response (events, or a
-        keep-alive, which Pub/Sub sends only on a stream it serves from that position) means Salesforce
-        accepted the position; silence does not, since an expired position may go unanswered for a while.
+        From a saved replay id, Pub/Sub only answers on a stream it serves from that position, so a
+        response shows Salesforce still keeps it; silence does not, since an expired position may go
+        unanswered for a while. From EARLIEST, silence may be a retained backlog not delivered yet, and
+        such a read saves no position anyway.
         """
-        return not self.from_position or self.received_any
+        return self.received_any
 
     @property
     def cancelled(self) -> bool:
@@ -259,7 +259,6 @@ class ChannelReader(threading.Thread):
         self.counters.inc("grpc_calls", "subscribe")
         self.connected_at = self.last_activity = time.monotonic()
         self.subscribed_at = time.time()
-        self.from_position = self.replay_id is not None
         self.received_any = False
         log.info("subscribed", extra={"topic": self.topic, "from": "replay_id" if self.replay_id else "EARLIEST"})
         try:

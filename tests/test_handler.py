@@ -1483,13 +1483,30 @@ def test_a_silent_read_after_a_long_pause_does_not_arm_the_read_time(read_at, ca
     assert _summary_line(caplog)["counters"]["errors"]["replay_id_invalid"] == 3
 
 
-def test_a_read_from_earliest_arms_the_read_time():
-    """With no position there is nothing to expire: a read to the end from EARLIEST is proof."""
+def test_only_a_read_that_receives_something_arms_the_read_time_from_earliest():
+    """A silent read from EARLIEST saves no position and may have missed a slow backlog: no time."""
     w = World(jobs=JOBS)
     w.s3.put_json("checkpoint.json", {"version": 1, "org_id": ORG_ID, "replay_ids": {}})
+    w.org.publish(
+        "data_graph", {"DataTransformDevName": "x", "LastRunStatus": "SUCCESS", "Tags": "null", "EventCreationDate": T0}
+    )
     w.invoke()
-    for channel in TOPICS:
-        assert abs(time.time() - _read_at(w, channel)) < 60
+    assert abs(time.time() - _read_at(w, "data_graph")) < 60
+    assert _read_at(w, "data_stream") is None and _read_at(w, "search_index") is None
+
+
+def test_a_silent_read_from_earliest_after_a_gap_does_not_arm_the_read_time(caplog):
+    """After a long pause the EARLIEST read may not deliver the retained backlog within the first wait."""
+    w = World(jobs=JOBS)
+    hundred_hours_ago = time.time() - 100 * 3600
+    seed(w, read_at={t: _iso(hundred_hours_ago) for t in TOPICS.values()})
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.org.publish("data_stream", ds_event(1))
+    w.org.first_delay[DS_TOPIC] = 1.0  # longer than the first event wait
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [r.levelno for r in _replay_lines(caplog)] == [logging.ERROR] * 3
+    assert _read_at(w, "data_stream") == pytest.approx(hundred_hours_ago, abs=1)
 
 
 def test_the_quiet_expiry_threshold_stays_well_under_the_documented_retention():
@@ -1538,8 +1555,10 @@ def test_a_checkpoint_without_read_times_reports_a_rejected_replay_id_as_a_gap_t
         w.invoke()
     assert [r.levelno for r in _replay_lines(caplog)] == [logging.ERROR] * 3
     assert _summary_counters(caplog)["errors"]["replay_id_invalid"] == 3
-    for channel in TOPICS:
-        assert abs(time.time() - _read_at(w, channel)) < 60
+    assert "read_at" not in w.checkpoint() or not w.checkpoint()["read_at"]  # nothing proved yet
+    w.org.publish("data_stream", ds_event(1))
+    w.invoke()
+    assert abs(time.time() - _read_at(w, "data_stream")) < 60  # the first event proves the channel
 
 
 def test_a_quiet_channel_records_its_read_time_at_most_once_an_hour():
@@ -1605,12 +1624,14 @@ def test_a_rejection_after_a_short_pause_is_still_a_quiet_channel(caplog):
 def test_a_read_stopped_by_the_budget_drops_the_read_time():
     """A read from EARLIEST that seemed at the end can be followed by a backlog: its time is not proof."""
     w = World(jobs=JOBS, read_budget_seconds=0.5)
-    seed(w, read_at={t: _iso(time.time() - 600) for t in TOPICS.values()})
+    ninety_minutes_ago = time.time() - 5400  # a read to the end would refresh it
+    seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
     w.org.endless.add(DS_TOPIC)
     w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
     w.invoke()
     assert _read_at(w, "data_stream") is None
-    assert _read_at(w, "search_index") is not None  # received nothing: kept
+    # Not found drained before the budget (the busy channel kept the handler busy): kept, not refreshed.
+    assert _read_at(w, "search_index") == pytest.approx(ninety_minutes_ago, abs=1)
 
 
 def test_a_read_time_in_the_future_is_not_trusted(caplog):
@@ -1673,7 +1694,8 @@ def test_a_failed_save_keeps_the_saved_position_and_read_time(caplog):
         w.invoke()
     assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
     assert TOPICS["data_stream"] not in w.checkpoint()["replay_ids"]
-    assert abs(time.time() - _read_at(w, "data_stream")) < 60
+    # The silent read from EARLIEST proves nothing: the time from before stays.
+    assert _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)
 
 
 def test_a_pass_cut_short_by_the_hard_deadline_records_no_read_time(monkeypatch):
@@ -1681,14 +1703,16 @@ def test_a_pass_cut_short_by_the_hard_deadline_records_no_read_time(monkeypatch)
     from tests import fakes
 
     w = World(jobs=JOBS)
-    two_hours_ago = time.time() - 7200
-    seed(w, read_at={t: _iso(two_hours_ago) for t in TOPICS.values()})
+    seed(w)  # no read time: a proven read would arm one
+    w.org.publish(
+        "data_graph", {"DataTransformDevName": "x", "LastRunStatus": "SUCCESS", "Tags": "null", "EventCreationDate": T0}
+    )  # read to its end with a response
     w.org.first_delay[DS_TOPIC] = 20.0
     monkeypatch.setattr(fakes.FakeCall, "cancel", lambda self: None)  # this stream ignores cancel
     summary = w.invoke(remaining_seconds=18.0)
     assert summary["read"] == "hard_deadline"
-    for channel in TOPICS:
-        assert _read_at(w, channel) == pytest.approx(two_hours_ago, abs=1)
+    assert replay_of(w, "data_graph") > 0  # saved
+    assert not w.checkpoint().get("read_at")
 
 
 def test_a_response_on_an_earlier_subscription_is_no_proof_for_the_next():
@@ -1736,3 +1760,19 @@ def test_a_response_on_an_earlier_subscription_is_no_proof_for_the_next():
     reader.join(timeout=2)
     assert stub.calls == 2 and reader.error is None
     assert not reader.position_proven
+
+
+def test_channels_due_at_different_times_are_refreshed_together():
+    """One checkpoint write an hour for all channels, not one per channel."""
+    w = World(jobs=JOBS)
+    seed(
+        w,
+        read_at={
+            DS_TOPIC: _iso(time.time() - 5400),
+            TOPICS["search_index"]: _iso(time.time() - 600),
+            TOPICS["data_graph"]: _iso(time.time() - 1200),
+        },
+    )
+    w.invoke()
+    times = [_read_at(w, channel) for channel in TOPICS]
+    assert all(abs(time.time() - t) < 60 for t in times)
