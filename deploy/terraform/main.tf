@@ -224,14 +224,16 @@ resource "aws_lambda_function" "this" {
 
   environment {
     variables = {
-      SFDC_SECRET_ARN       = var.salesforce_secret_arn
-      SFDC_JWT_AUDIENCE     = var.salesforce_login_url
-      MC_SECRET_ARN         = var.monte_carlo_secret_arn
-      MC_ETL_CONTAINER_UUID = var.monte_carlo_etl_container_uuid
-      MC_INGEST_ENDPOINT    = var.monte_carlo_ingest_endpoint
-      STATE_S3_URI          = local.state_s3_uri
-      JOB_REFRESH_SECONDS   = tostring(var.job_refresh_seconds)
-      EVENT_TYPES           = "data_stream,data_graph,search_index"
+      SFDC_SECRET_ARN                   = var.salesforce_secret_arn
+      SFDC_JWT_AUDIENCE                 = var.salesforce_login_url
+      MC_SECRET_ARN                     = var.monte_carlo_secret_arn
+      MC_ETL_CONTAINER_UUID             = var.monte_carlo_etl_container_uuid
+      MC_INGEST_ENDPOINT                = var.monte_carlo_ingest_endpoint
+      STATE_S3_URI                      = local.state_s3_uri
+      JOB_REFRESH_SECONDS               = tostring(var.job_refresh_seconds)
+      TOKEN_CHECK_AFTER_SILENCE_SECONDS = tostring(var.token_check_after_silence_seconds)
+      TOKEN_CHECK_INTERVAL_SECONDS      = tostring(var.token_check_interval_seconds)
+      EVENT_TYPES                       = "data_stream,data_graph,search_index"
     }
   }
 

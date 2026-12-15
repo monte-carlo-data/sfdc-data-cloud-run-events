@@ -56,6 +56,8 @@ The deployment templates set these environment variables on the function:
 | `MC_INGEST_ENDPOINT` | `MonteCarloIngestEndpoint` / `monte_carlo_ingest_endpoint` | Monte Carlo ingestion endpoint (must be `https://`) |
 | `STATE_S3_URI` | state bucket and `StatePrefix` / `state_prefix` | `s3://<bucket>/<prefix>` where the state objects live (the prefix already ends in `/`) |
 | `JOB_REFRESH_SECONDS` | `JobRefreshSeconds` / `job_refresh_seconds` | Job list refresh interval |
+| `TOKEN_CHECK_AFTER_SILENCE_SECONDS` | `TokenCheckAfterSilenceSeconds` / `token_check_after_silence_seconds` | Seconds without events (plus 30) before one REST call checks the Salesforce token: about 3 minutes with the default 120 (see [The access token check](docs/deployment.md#the-access-token-check)) |
+| `TOKEN_CHECK_INTERVAL_SECONDS` | `TokenCheckIntervalSeconds` / `token_check_interval_seconds` | Seconds (plus 30) between token checks, at most one every 6 minutes with the default 300 whatever the events do (a login or list refresh counts as one); `0` = never check |
 | `EVENT_TYPES` | fixed | `data_stream,data_graph,search_index`: the three event channels read |
 
 `app/config.py` lists every variable the collector reads, with its default.

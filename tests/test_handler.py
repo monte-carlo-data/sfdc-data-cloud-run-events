@@ -11,7 +11,7 @@ from app import handler as handler_module
 from app.config import TOPICS
 from app.handler import _iso
 from app.logs import JsonFormatter
-from tests.fakes import ORG_ID, World, rid_bytes
+from tests.fakes import ORG_ID, PUBSUB_AUTH_ERROR, RpcError, World, rid_bytes
 
 T0 = (int(time.time()) - 3600) * 1000  # ms, recent: open runs older than 7 days are pruned
 DS_UUID, DS_ID = "fake-stream-uuid-1", "1dsFAKE00000000001"
@@ -81,10 +81,10 @@ def test_events_become_runs_and_the_checkpoint_advances():
     assert replay_of(w, "data_stream") == rid
     assert w.closed == 1  # the gRPC channel is closed every invocation
 
-    # Next minute: nothing new, nothing pushed, only the token check (index is fresh).
+    # Next minute: nothing new, nothing pushed, no Salesforce REST call (index fresh, token proven).
     w.invoke()
     assert len(w.pusher.runs) == 1
-    assert w.sfdc.calls == ["token_check"]
+    assert w.sfdc.calls == []
 
 
 def test_without_checkpoint_reads_from_earliest_but_replays_no_history():
@@ -376,6 +376,7 @@ def test_unauthenticated_stream_logs_in_again_once():
     seed(w)
     w.org.publish("data_stream", ds_event(1))
     w.sfdc.token()
+    w.sfdc.clock.advance(600)  # a token Pub/Sub refuses right after a login is not replaced yet
     w.org.unauthenticated_once.add(TOPICS["data_stream"])
     w.invoke()
     assert w.sfdc.logins == 2
@@ -402,7 +403,7 @@ def test_refresh_uses_exactly_the_three_list_queries_when_due():
     assert w.sfdc.calls == ["soql_DataStream", "soql_DataGraph", "ssot_search_index"]
     assert w.job_index()["jobs"] == JOBS
     w.invoke()
-    assert w.sfdc.calls[3:] == ["token_check"]  # not due again for 15 minutes
+    assert w.sfdc.calls[3:] == []  # not due again for 15 minutes
 
 
 def test_refresh_interval_is_configurable():
@@ -1059,32 +1060,6 @@ def test_unknown_status_is_logged_counted_and_kept_in_progress(caplog):
     assert _summary_line(caplog)["counters"]["errors"] == {"unknown_status": 1}
 
 
-def test_a_silently_dead_token_is_replaced_before_reading():
-    """Salesforce stops honouring the cached token: Subscribe returns nothing and raises nothing."""
-    w = World(jobs=JOBS)
-    seed(w)
-    w.invoke()
-    w.org.dead_tokens.add(w.sfdc.token()["access_token"])
-    w.org.publish("data_stream", ds_event(1))
-    summary = w.invoke()
-    assert summary["status"] == "ok" and len(w.pusher.runs) == 1
-    assert w.sfdc.logins == 2
-    assert w.sfdc.counters.get("auth", "token_rejected_rest") == 1
-
-
-def test_the_token_is_checked_once_per_invocation_unless_it_already_worked():
-    w = World(jobs=JOBS)
-    seed(w)
-    w.invoke()  # logged in during this invocation
-    assert w.sfdc.calls.count("token_check") == 0
-    w.invoke()
-    w.invoke()
-    assert w.sfdc.calls.count("token_check") == 2
-    seed(w, index_age_s=1000)  # a job refresh: its REST calls prove the token
-    w.invoke()
-    assert w.sfdc.calls.count("token_check") == 2
-
-
 def test_a_failing_token_check_never_aborts_the_invocation(caplog):
     import http.client
 
@@ -1092,14 +1067,16 @@ def test_a_failing_token_check_never_aborts_the_invocation(caplog):
     seed(w)
     w.invoke()
 
-    def broken(deadline=None):
+    def broken(deadline=None, **_):
         raise http.client.IncompleteRead(b"")
 
     w.sfdc.check_token = broken
+    w.sfdc.clock.advance(600)
     w.org.publish("data_stream", ds_event(1))
     with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
         summary = w.invoke()
     assert summary["status"] == "ok" and len(w.pusher.runs) == 1
+    assert summary["token_check_result"] == "failed"
     assert _summary_line(caplog)["counters"]["errors"] == {"token_check": 1}
 
 
@@ -1111,13 +1088,16 @@ def test_a_rate_limited_token_check_counts_as_throttled_and_is_bounded(caplog):
     w.invoke()
     seen = []
 
-    def limited(deadline=None):
+    def limited(deadline=None, **_):
         seen.append(deadline - time.monotonic())
         raise SalesforceLimitError("token_check: HTTP 403 REQUEST_LIMIT_EXCEEDED")
 
     w.sfdc.check_token = limited
+    w.sfdc.clock.advance(600)
     with caplog.at_level(logging.INFO, logger="sfdc_run_events"):
-        assert w.invoke()["status"] == "ok"
+        summary = w.invoke()
+    assert summary["status"] == "ok"
+    assert (summary["token_check"], summary["token_check_result"]) == ("checked_interval", "throttled")
     counters = _summary_line(caplog)["counters"]
     assert counters["throttled"] == {"rest_request_limit": 1} and counters["errors"] == {}
     assert 0 < seen[0] <= handler_module.TOKEN_CHECK_BUDGET_SECONDS
@@ -1146,10 +1126,11 @@ def test_a_failed_login_in_the_token_check_reaches_the_handler():
     seed(w)
     w.invoke()
 
-    def refused(deadline=None):
+    def refused(deadline=None, **_):
         raise SalesforceAuthError("token request failed: HTTP 400 invalid_grant")
 
     w.sfdc.check_token = refused
+    w.sfdc.clock.advance(600)
     with pytest.raises(SalesforceAuthError):
         w.invoke()
 
@@ -1163,3 +1144,289 @@ def test_a_held_event_that_cannot_become_a_run_is_dropped_not_a_stall():
     w.s3.put_json("checkpoint.json", cp)
     assert w.invoke()["status"] == "ok"
     assert w.pusher.runs == [] and w.checkpoint()["held_events"] == []
+
+
+# --- when the access token is checked -------------------------------------------------------------
+# A token Salesforce no longer honours makes Subscribe deliver nothing without an error; only a REST
+# call shows it. Events prove the token for TOKEN_CHECK_AFTER_SILENCE_SECONDS; a login, a check or a
+# job list refresh proves it for TOKEN_CHECK_INTERVAL_SECONDS, so there is at most one check per
+# interval whatever the events do. Proofs are dated at the start of their run and each limit has a
+# 30 s margin, so with runs a minute apart the defaults check in the third minute of silence (once the
+# last check is over 6 minutes old), then every sixth minute. Each run's summary says what it decided.
+
+
+def _run(w: World, seconds: float = 60) -> dict:
+    """Invoke ``seconds`` (wall clock) after the previous run started."""
+    w.sfdc.clock.advance(seconds)
+    return w.invoke()
+
+
+def _make_refresh_due(w: World) -> None:
+    index = w.job_index()
+    index["loaded_at"] = index["attempted_at"] = _iso(time.time() - 1000)
+    w.s3.put_json("job_index.json", index)
+
+
+def _no_errors(w: World) -> bool:
+    return w.sfdc.counters.as_dict()["errors"] == {}
+
+
+def _busy_then_silence(w: World) -> dict:
+    """Events every minute for long enough that the last check is over 6 minutes old, then none."""
+    seed(w)
+    w.invoke()
+    w.org.publish("data_stream", ds_event(1))
+    summary = _run(w, 1000)
+    assert summary["token_check"] == "checked_interval" and w.sfdc.calls == ["token_check"]
+    for i in range(6):
+        w.org.publish("data_stream", ds_event(2 + i))
+        summary = _run(w)
+        assert summary["token_check"] == "skipped_events_recent"
+    assert len(w.pusher.runs) == 7
+    w.sfdc.calls.clear()
+    return summary
+
+
+def test_a_warm_token_proven_by_recent_events_makes_no_rest_call():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()  # cold start: logs in
+    w.org.publish("data_stream", ds_event(1))
+    summary = _run(w)  # the login a minute ago proves the token: no check; reads the event
+    assert summary["token_check"] == "skipped_rest_recent" and "token_check_result" not in summary
+    assert len(w.pusher.runs) == 1
+    _run(w)
+    summary = _run(w)  # the events, two minutes ago, prove it
+    assert summary["token_check"] == "skipped_events_recent"
+    assert summary["seconds_since_events"] == 120 and summary["seconds_since_login"] == 180
+    assert summary["seconds_since_check"] is None
+    assert w.sfdc.calls == []  # no REST call at all while no refresh is due
+    assert w.sfdc.logins == 1 and _no_errors(w)
+
+
+@pytest.mark.parametrize("late", [-10, 0, 10])
+def test_after_events_stop_the_token_is_checked_in_the_third_minute(late):
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    _run(w, 60 + late)
+    summary = _run(w, 60)  # two minutes of silence, give or take a run started 10 s early or late
+    assert summary["token_check"] == "skipped_events_recent"
+    assert w.sfdc.calls == [] and _no_errors(w)
+    summary = _run(w, 60)
+    assert w.sfdc.calls == ["token_check"]
+    assert (summary["token_check"], summary["token_check_result"]) == ("checked_after_silence", "accepted")
+    assert summary["seconds_since_events"] == 180 + late
+
+
+def test_a_recent_check_holds_back_the_check_after_silence():
+    """At most one check per interval: a refresh a minute after the events counts as one."""
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    _make_refresh_due(w)
+    _run(w)  # a list refresh a minute after the last events
+    calls = len(w.sfdc.calls)
+    _run(w)
+    for _ in range(4):
+        summary = _run(w)  # the silence is reached, the refresh is under 6 minutes old
+        assert summary["token_check"] == "skipped_capped"
+    assert w.sfdc.calls[calls:] == []
+    summary = _run(w)
+    assert w.sfdc.calls[calls:] == ["token_check"]
+    assert summary["token_check"] == "checked_after_silence"
+
+
+def test_while_silent_the_token_is_checked_every_sixth_minute():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()  # login: counts as a check
+    for _ in range(5):
+        assert _run(w)["token_check"] == "skipped_rest_recent"
+    assert w.sfdc.calls == [] and _no_errors(w)  # 5 minutes since the login
+    assert _run(w)["token_check"] == "checked_interval"
+    assert w.sfdc.calls == ["token_check"]
+    for _ in range(5):
+        _run(w)
+    assert w.sfdc.calls == ["token_check"]
+    _run(w)
+    assert w.sfdc.calls == ["token_check", "token_check"]
+
+
+@pytest.mark.parametrize("every", [3, 4, 5, 10])
+def test_sparse_events_cost_at_most_one_check_per_interval(every):
+    """Events every few minutes reach the silence again and again; the interval still caps the checks."""
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    for minute in range(1, 61):
+        if minute % every == 0:
+            w.org.publish("data_stream", ds_event(100 + minute))
+        _run(w)
+    assert set(w.sfdc.calls) == {"token_check"} and _no_errors(w)
+    assert len(w.sfdc.calls) <= 10  # one per 6 minutes at most
+
+
+def test_the_job_list_refresh_counts_as_a_check():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    _make_refresh_due(w)
+    _run(w, 180)
+    assert w.sfdc.calls == ["soql_DataStream", "soql_DataGraph", "ssot_search_index"]
+    for _ in range(5):
+        _run(w)  # the login is older than the interval, the refresh is not
+    assert w.sfdc.calls[3:] == []
+    _run(w)
+    assert w.sfdc.calls[3:] == ["token_check"]
+
+
+def test_a_login_after_the_events_counts_for_the_interval():
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    w.sfdc.invalidate()
+    _run(w)  # a new login (here: a refused token), a minute after the last events
+    assert w.sfdc.logins == 2
+    for _ in range(5):
+        _run(w)  # past the silence, within the interval of the login
+    assert w.sfdc.calls == [] and _no_errors(w)
+    _run(w)
+    assert w.sfdc.calls == ["token_check"]
+
+
+def test_a_rejected_check_logs_in_again_reads_and_resets_the_interval():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    w.org.dead_tokens.add(w.sfdc.token()["access_token"])
+    first = w.org.publish("data_stream", ds_event(1))
+    for _ in range(5):
+        summary = _run(w)  # the login still counts: no check, and the dead token reads nothing
+        assert summary["status"] == "ok" and w.pusher.runs == [] and w.sfdc.calls == [] and _no_errors(w)
+    assert replay_of(w, "data_stream") == 0  # the position did not move past the unread event
+    summary = _run(w)  # checked, refused, new login, then read in the same run
+    assert (summary["token_check"], summary["token_check_result"]) == ("checked_interval", "rejected")
+    assert w.sfdc.calls == ["token_check"]
+    assert w.sfdc.logins == 2 and w.sfdc.counters.get("auth", "token_rejected_rest") == 1
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+    assert replay_of(w, "data_stream") == first
+    for _ in range(5):
+        _run(w)
+    assert w.sfdc.calls == ["token_check"]  # the new login proves it
+    assert len(w.pusher.runs) == 1  # not pushed twice
+
+
+def test_the_silence_and_the_interval_are_settings():
+    w = World(jobs=JOBS, token_check_after_silence_seconds=30, token_check_interval_seconds=60)
+    _busy_then_silence(w)
+    _run(w)  # 60 s: within 30 s plus the margin
+    assert w.sfdc.calls == []
+    assert _run(w)["token_check"] == "checked_after_silence"
+    assert _run(w)["token_check"] == "skipped_rest_recent"  # 60 s: within 60 s plus the margin
+    assert _run(w)["token_check"] == "checked_interval"
+    assert w.sfdc.calls == ["token_check", "token_check"]
+
+
+def test_a_long_interval_is_a_setting():
+    w = World(jobs=JOBS, token_check_interval_seconds=900)
+    seed(w)
+    w.invoke()
+    _run(w, 900)
+    assert w.sfdc.calls == []
+    _run(w)
+    assert w.sfdc.calls == ["token_check"]
+
+
+def test_a_silence_longer_than_the_interval_delays_the_first_check():
+    """After events, nothing is checked for the whole silence; without events, every interval."""
+    w = World(jobs=JOBS, token_check_after_silence_seconds=3600, token_check_interval_seconds=300)
+    _busy_then_silence(w)
+    _run(w, 3600)
+    assert w.sfdc.calls == []
+    _run(w)
+    assert w.sfdc.calls == ["token_check"]
+    _run(w, 300)
+    assert w.sfdc.calls == ["token_check"]
+    _run(w)
+    assert w.sfdc.calls == ["token_check", "token_check"]
+
+
+def test_an_interval_of_zero_never_checks_the_token():
+    w = World(jobs=JOBS, token_check_interval_seconds=0)
+    seed(w)
+    w.invoke()
+    summary = _run(w, 86400)
+    assert summary["token_check"] == "off" and summary["seconds_since_login"] == 86400
+    assert w.sfdc.calls == [] and _no_errors(w)
+
+
+def test_a_clock_that_goes_back_makes_the_check_due():
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    summary = _run(w, -3600)
+    assert w.sfdc.calls == ["token_check"]
+    assert summary["seconds_since_events"] is None and summary["seconds_since_check"] is None
+
+
+def test_a_pubsub_auth_error_logs_in_again_and_reads_in_the_same_run():
+    """Pub/Sub reports a session it no longer accepts as INTERNAL with the auth error code."""
+    w = World(jobs=JOBS, token_check_interval_seconds=0)
+    seed(w)
+    w.invoke()
+    w.org.pubsub_refused_tokens.add(w.sfdc.token()["access_token"])
+    rid = w.org.publish("data_stream", ds_event(1))
+    summary = _run(w, 600)
+    assert summary["status"] == "ok"
+    assert w.sfdc.logins == 2  # one new login shared by the three channels
+    assert w.sfdc.counters.get("auth", "token_rejected_pubsub") >= 1
+    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 1000}"]
+    assert replay_of(w, "data_stream") == rid
+    _run(w)
+    assert len(w.pusher.runs) == 1
+
+
+@pytest.mark.parametrize(
+    ("details", "metadata", "refused"),
+    [
+        ("An authentication exception occurred.", PUBSUB_AUTH_ERROR, True),  # in the trailing metadata
+        (f"An authentication exception occurred. [{PUBSUB_AUTH_ERROR}]", None, True),  # only in details
+        ("An internal error occurred.", None, False),
+    ],
+)
+def test_the_auth_error_code_is_found_in_the_details_or_the_trailing_metadata(details, metadata, refused):
+    import grpc
+
+    from app.pubsub import _token_refused
+
+    assert _token_refused(RpcError(grpc.StatusCode.INTERNAL, details, metadata)) is refused
+
+
+def test_repeated_pubsub_auth_errors_back_off_instead_of_logging_in_every_run():
+    """A refusal that a new login does not cure (e.g. sessions locked to an IP) costs one login per 5 minutes."""
+    w = World(jobs=JOBS, token_check_interval_seconds=0)
+    seed(w)
+    w.invoke()
+    w.org.pubsub_refuses_every_token = True
+    w.org.publish("data_stream", ds_event(1))
+    started = time.monotonic()
+    summary = _run(w, 600)
+    assert time.monotonic() - started < 5
+    assert summary["status"] == "read_error"
+    assert w.sfdc.counters.get("auth", "token_rejected_pubsub") >= 1  # recognised as a refused token
+    assert w.sfdc.logins == 2  # one new login, shared by the three channels
+    for _ in range(4):  # the new token is refused too: no new login while it is under 5 minutes old
+        assert _run(w)["status"] == "read_error"
+    assert w.sfdc.logins == 2
+    _run(w)
+    assert w.sfdc.logins == 3
+    assert w.pusher.runs == [] and replay_of(w, "data_stream") == 0  # nothing skipped meanwhile
+
+
+def test_another_internal_error_is_not_taken_for_a_rejected_token(monkeypatch):
+    from tests import fakes
+
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    monkeypatch.setattr(fakes, "PUBSUB_AUTH_ERROR", "sfdc.platform.eventbus.grpc.service.unavailable")
+    w.org.pubsub_refused_tokens.add(w.sfdc.token()["access_token"])
+    summary = w.invoke()
+    assert summary["status"] == "read_error" and w.sfdc.logins == 1
+    assert w.sfdc.counters.get("errors", "pubsub_internal") == 3

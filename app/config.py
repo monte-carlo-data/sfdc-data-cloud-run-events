@@ -1,5 +1,6 @@
 """Runtime configuration, read from environment variables once per Lambda container."""
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -16,15 +17,35 @@ def _bool(name: str, default: bool) -> bool:
     return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes")
 
 
+def _number(name: str, default: str, rule: str) -> float:
+    """The variable as a finite number (CloudFormation Number parameters accept decimals such as 900.0)."""
+    raw = os.environ.get(name) or default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be {rule}, not {raw!r}")
+    return value
+
+
 def _positive_int(name: str, default: str) -> int:
-    value = int(os.environ.get(name) or default)
+    rule = "a whole number of at least 1"
+    value = int(_number(name, default, rule))
     if value < 1:
-        raise ValueError(f"{name} must be a whole number of at least 1")
+        raise ValueError(f"{name} must be {rule}")
+    return value
+
+
+def _non_negative(name: str, default: str) -> float:
+    value = _number(name, default, "0 or more")
+    if value < 0:
+        raise ValueError(f"{name} must be 0 or more")
     return value
 
 
 def _positive(name: str, default: str) -> float:
-    value = float(os.environ.get(name) or default)
+    value = _number(name, default, "greater than 0")
     if value <= 0:
         raise ValueError(f"{name} must be greater than 0")
     return value
@@ -48,6 +69,11 @@ class Config:
     event_types: list[str] = field(default_factory=lambda: list(TOPICS))
     job_refresh_seconds: int = 900
     resource_exhausted_backoff_seconds: int = 900
+    # The Salesforce token is checked with one REST call once no events arrived for
+    # `token_check_after_silence_seconds`, and at most once per `token_check_interval_seconds` whatever
+    # the events do (a login or the job list refresh counts as a check). Interval 0 = never check.
+    token_check_after_silence_seconds: float = 120
+    token_check_interval_seconds: float = 300
     # Reading: stop after `read_budget_seconds`, or earlier once every channel is drained. A channel
     # is drained after `quiet_seconds` without a message, or `first_event_wait_seconds` without its
     # first one (a backlog arrives 4-6.5 s after connecting; keep-alives only every ~120 s).
@@ -77,6 +103,8 @@ class Config:
             event_types=event_types,
             job_refresh_seconds=_positive_int("JOB_REFRESH_SECONDS", "900"),
             resource_exhausted_backoff_seconds=_positive_int("RESOURCE_EXHAUSTED_BACKOFF_SECONDS", "900"),
+            token_check_after_silence_seconds=_non_negative("TOKEN_CHECK_AFTER_SILENCE_SECONDS", "120"),
+            token_check_interval_seconds=_non_negative("TOKEN_CHECK_INTERVAL_SECONDS", "300"),
             read_budget_seconds=_positive("READ_BUDGET_SECONDS", "30"),
             quiet_seconds=_positive("QUIET_SECONDS", "3"),
             first_event_wait_seconds=_positive("FIRST_EVENT_WAIT_SECONDS", "10"),

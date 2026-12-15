@@ -6,8 +6,11 @@ Each invocation:
 2. refreshes the job index if it is older than ``JOB_REFRESH_SECONDS`` (3 list queries; skipped,
    keeping the previous index, on ``REQUEST_LIMIT_EXCEEDED`` / HTTP 429 or when time is short);
 3. retries events held for unknown jobs once the index has been refreshed since they arrived;
-4. reads each channel from its saved replay id until it is quiet or the read budget is spent
-   (not at all while paused after ``RESOURCE_EXHAUSTED``);
+4. checks the Salesforce token with one REST call when no events arrived for
+   ``TOKEN_CHECK_AFTER_SILENCE_SECONDS`` and no check, login or refresh, whenever made, is younger
+   than ``TOKEN_CHECK_INTERVAL_SECONDS`` (see ``TokenProofs.decide``), then reads each channel from
+   its saved replay id until it is quiet or the read budget is spent (not at all while paused after
+   ``RESOURCE_EXHAUSTED``);
 5. builds runs, pushes them in batches of 100 and saves the checkpoint after each accepted batch;
 6. logs one ``invocation summary`` line with counters and returns a small summary.
 
@@ -121,6 +124,7 @@ def run_once(deps: Deps, remaining_seconds: float | None = None) -> dict:
     hard_deadline = started + max(budget - SAFETY_SECONDS, 1.0)
     counters = Counters()
     deps.sfdc.counters = counters
+    deps.sfdc.begin_run()  # dates this run's proofs of the token (see TokenProofs)
     inv = _Invocation(deps, counters, hard_deadline)
     try:
         inv.run()
@@ -545,6 +549,8 @@ class _Invocation:
             self.counters.inc("keepalives", channel_type)
             return
         self.counters.inc("events", channel_type)
+        # Pub/Sub delivers nothing with a token Salesforce no longer honours: an event proves it.
+        self.sfdc.mark_alive()
         anchor = self.anchors.get(topic)
         if anchor is not None:
             created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate"))
@@ -556,22 +562,47 @@ class _Invocation:
         self._handle(channel_type, event, replay_id=replay_id)
 
     def _check_token(self) -> None:
-        """Replace a token Salesforce no longer honours: Pub/Sub would deliver nothing, silently."""
+        """Replace a token Salesforce no longer honours: Pub/Sub would deliver nothing, silently.
+
+        Costs one REST call, and only when no events arrived for ``token_check_after_silence_seconds``
+        and no check, login or job list refresh is younger than ``token_check_interval_seconds``
+        (``TokenProofs.decide``; interval 0: never check). The decision, its result and the age of
+        each proof go in the invocation summary.
+        """
+        ages = self.sfdc.proof_ages()
+        self.summary.update(
+            seconds_since_events=ages["events"], seconds_since_check=ages["check"], seconds_since_login=ages["login"]
+        )
+        if self.cfg.token_check_interval_seconds <= 0:
+            self.summary["token_check"] = "off"
+            return
+        silence = self.cfg.token_check_after_silence_seconds
+        interval = self.cfg.token_check_interval_seconds
+        decision = self.sfdc.decide(silence, interval)
+        self.summary["token_check"] = decision
+        if not decision.startswith("checked"):
+            return
         deadline = min(time.monotonic() + TOKEN_CHECK_BUDGET_SECONDS, self.hard_deadline - PUSH_RESERVE_SECONDS)
+        rejected = self.counters.get("auth", "token_rejected_rest")
         try:
-            self.sfdc.check_token(deadline)
+            self.sfdc.check_token(deadline, silence_seconds=silence, interval_seconds=interval)
+            result = "rejected" if self.counters.get("auth", "token_rejected_rest") > rejected else "accepted"
         except BudgetExceeded:
-            pass  # _read decides whether there is time left to read
+            result = "no_time"  # _read decides whether there is time left to read
         except SalesforceAuthError:
+            self.summary["token_check_result"] = "login_failed"
             raise  # the login itself failed: handler() reloads the secret
         except SalesforceLimitError as e:
+            result = "throttled"
             self.counters.inc("throttled", "rest_request_limit")
             log.warning(
                 "API request limit reached; reading without checking the token", extra={"details": str(e)[:200]}
             )
         except Exception:  # optional: never let it stop the invocation
+            result = "failed"
             self.counters.inc("errors", "token_check")
             log.exception("could not check the Salesforce access token; reading with it")
+        self.summary["token_check_result"] = result
 
     def _read(self) -> None:
         from .pubsub import ChannelReader

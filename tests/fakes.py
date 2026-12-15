@@ -19,7 +19,7 @@ from app.config import TOPICS, Config
 from app.counters import Counters
 from app.handler import Deps
 from app.pusher import PushError
-from app.sfdc import SalesforceLimitError
+from app.sfdc import PUBSUB_RELOGIN_MIN_TOKEN_AGE_SECONDS, SalesforceLimitError, TokenProofs
 from app.state import StateStore
 
 ORG_ID = "00DFAKEORG000001"
@@ -92,8 +92,25 @@ class FakeS3:
 # --- Salesforce REST ------------------------------------------------------------------------------
 
 
-class FakeSalesforce:
-    def __init__(self, jobs: dict | None = None, org: "FakeOrg | None" = None):
+class FakeClock:
+    """Wall-clock time that moves only when a test says so."""
+
+    def __init__(self, now: float = 1_800_000_000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeSalesforce(TokenProofs):
+    """The real client's token proofs and check rule (``TokenProofs``) over fake REST calls."""
+
+    def __init__(self, jobs: dict | None = None, org: "FakeOrg | None" = None, clock: FakeClock | None = None):
+        self.clock = clock or FakeClock()
+        super().__init__(self.clock)
         self.org = org
         self.jobs = jobs or {"data_stream": {}, "data_graph": {}, "search_index": {}}
         self.counters = Counters()
@@ -102,7 +119,6 @@ class FakeSalesforce:
         self.fail_types: set[str] = set()  # job types whose list query fails with HTTP 400
         self._token = None
         self.calls: list[str] = []
-        self._proven_for = None  # like the real client: counters of the invocation the token last worked in
 
     def token(self) -> dict:
         if self._token is None:
@@ -113,7 +129,7 @@ class FakeSalesforce:
                 "instance_url": "https://example.invalid",
                 "org_id": ORG_ID,
             }
-            self._proven_for = self.counters
+            self.mark_login()
         return self._token
 
     @property
@@ -128,21 +144,35 @@ class FakeSalesforce:
         tok = self.token()
         return (("accesstoken", tok["access_token"]), ("instanceurl", tok["instance_url"]), ("tenantid", ORG_ID))
 
-    def check_token(self, deadline=None) -> None:
-        """Like the real client: one REST call, logging in again if the token is refused."""
-        if self._proven_for is self.counters:
-            return
+    def pubsub_refused(self, access_token) -> bool:
+        """Like the real client: drop a refused token unless it is too new to be worth replacing."""
+        if self._token is None or self._token.get("access_token") != access_token:
+            return True
+        age = self.token_age()
+        if age is not None and age < PUBSUB_RELOGIN_MIN_TOKEN_AGE_SECONDS:
+            return False
+        self._token = None
+        return True
+
+    def check_token(self, deadline=None, *, silence_seconds: float, interval_seconds: float) -> str:
+        """Like the real client: one REST call when due; a refused token logs in again."""
+        decision = self.decide(silence_seconds, interval_seconds)
+        if not decision.startswith("checked"):
+            return decision
         self.calls.append("token_check")
         self.counters.inc("rest_calls", "token_check")
         if self.org is not None and (self._token or {}).get("access_token") in self.org.dead_tokens:
             self.counters.inc("auth", "token_rejected_rest")
             self.invalidate()
             self.token()
+        else:
+            self.mark_rest()
+        return decision
 
     def _call(self, label: str):
         self.calls.append(label)
         self.counters.inc("rest_calls", label)
-        self._proven_for = self.counters  # only a 401 would not prove the token; the fake never sends one
+        self.mark_rest()  # only a 401 would not prove the token; the fake never sends one
         if self.limit_error:
             raise SalesforceLimitError(f"{label}: HTTP 403 REQUEST_LIMIT_EXCEEDED")
         job_type = {"soql_DataStream": "data_stream", "soql_DataGraph": "data_graph"}.get(label, "search_index")
@@ -167,14 +197,21 @@ class FakeSalesforce:
 
 
 class RpcError(grpc.RpcError):
-    def __init__(self, code, details=""):
-        self._code, self._details = code, details
+    def __init__(self, code, details="", error_code=None):
+        self._code, self._details, self._error_code = code, details, error_code
 
     def code(self):
         return self._code
 
     def details(self):
         return self._details
+
+    def trailing_metadata(self):
+        return (("error-code", self._error_code),) if self._error_code else ()
+
+
+# What Pub/Sub returns for a session Salesforce no longer accepts (documented under "Handle Errors").
+PUBSUB_AUTH_ERROR = "sfdc.platform.eventbus.grpc.service.auth.error"
 
 
 class FakeOrg:
@@ -186,6 +223,9 @@ class FakeOrg:
         self.rejected_replay_ids: set[bytes] = set()
         self.resource_exhausted: set[str] = set()
         self.unauthenticated_once: set[str] = set()
+        # Access tokens Pub/Sub refuses with INTERNAL + the auth error code (REST may still accept them).
+        self.pubsub_refused_tokens: set[str] = set()
+        self.pubsub_refuses_every_token = False
         # Access tokens Salesforce no longer honours: REST answers 401, Subscribe just delivers nothing.
         self.dead_tokens: set[str] = set()
         self.unavailable: set[str] = set()  # topics whose subscription fails with UNAVAILABLE
@@ -269,6 +309,11 @@ class FakeStub:
         if topic in self.org.unauthenticated_once:
             self.org.unauthenticated_once.discard(topic)
             return _Failing(RpcError(grpc.StatusCode.UNAUTHENTICATED, "bad token"))
+        token = dict(metadata).get("accesstoken")
+        if self.org.pubsub_refuses_every_token or token in self.org.pubsub_refused_tokens:
+            return _Failing(
+                RpcError(grpc.StatusCode.INTERNAL, "An authentication exception occurred.", PUBSUB_AUTH_ERROR)
+            )
         if dict(metadata).get("accesstoken") in self.org.dead_tokens:
             return FakeCall(self.org, topic, None)  # silent: no event, no error
         if first.replay_preset == 1:  # EARLIEST: everything still retained

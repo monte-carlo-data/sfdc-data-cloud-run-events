@@ -69,6 +69,10 @@ run "defaults" {
     error_message = "refresh interval default changed"
   }
   assert {
+    condition     = aws_lambda_function.this.environment[0].variables["TOKEN_CHECK_AFTER_SILENCE_SECONDS"] == "120" && aws_lambda_function.this.environment[0].variables["TOKEN_CHECK_INTERVAL_SECONDS"] == "300"
+    error_message = "token check defaults changed"
+  }
+  assert {
     condition     = aws_lambda_function.this.environment[0].variables["EVENT_TYPES"] == "data_stream,data_graph,search_index"
     error_message = "the deployment must read exactly the three documented channels"
   }
@@ -174,7 +178,7 @@ run "release_download" {
     error_message = "without package_path the module must download"
   }
   assert {
-    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v0.2.1/sfdc-run-events-0.2.1-arm64.zip"
+    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v0.3.0/sfdc-run-events-0.3.0-arm64.zip"
     error_message = "default download URL must be the pinned release asset"
   }
 }
