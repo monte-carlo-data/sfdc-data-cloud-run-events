@@ -13,7 +13,7 @@ Metadata:
       - Label: { default: Monte Carlo }
         Parameters: [MonteCarloEtlContainerUuid, MonteCarloIngestEndpoint]
       - Label: { default: Collector }
-        Parameters: [FunctionName, ScheduleState, JobRefreshSeconds, StateBucketName, StatePrefix]
+        Parameters: [FunctionName, ScheduleState, JobRefreshSeconds, TokenCheckAfterSilenceSeconds, TokenCheckIntervalSeconds, StateBucketName, StatePrefix]
       - Label: { default: Logs and alarms }
         Parameters: [CreateLogGroup, LogRetentionDays, PushStalledAlarmSeconds, AlarmSnsTopicArn]
       - Label: { default: Monte Carlo support access }
@@ -35,7 +35,7 @@ Parameters:
       for every version: CloudFormation only updates the function when the key changes.
   PackageVersion:
     Type: String
-    Default: 0.2.1
+    Default: 0.3.0
     Description: Release version. Only used to build the default PackageS3Key.
     AllowedPattern: '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$'
   Architecture:
@@ -101,6 +101,21 @@ Parameters:
     Default: 900
     MinValue: 300
     Description: How often the list of Data Cloud jobs is reloaded from Salesforce, in seconds.
+  TokenCheckAfterSilenceSeconds:
+    Type: Number
+    Default: 120
+    MinValue: 0
+    Description: >-
+      Check the Salesforce access token with one REST call once no events have arrived for this
+      many seconds plus 30. See docs/deployment.md, "The access token check".
+  TokenCheckIntervalSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    Description: >-
+      Check the Salesforce access token at most once per this many seconds plus 30 after the last
+      check, login or job list refresh, whatever the events do. 0 never checks it; a token
+      Salesforce stops accepting is then replaced at the next job list refresh.
   StateBucketName:
     Type: String
     Default: ""
@@ -327,6 +342,8 @@ Resources:
             - "s3://${Bucket}/${StatePrefix}"
             - Bucket: !If [CreateStateBucket, !Ref StateBucket, !Ref StateBucketName]
           JOB_REFRESH_SECONDS: !Ref JobRefreshSeconds
+          TOKEN_CHECK_AFTER_SILENCE_SECONDS: !Ref TokenCheckAfterSilenceSeconds
+          TOKEN_CHECK_INTERVAL_SECONDS: !Ref TokenCheckIntervalSeconds
           # The three channels docs/deployment.md asks the Salesforce user to have access to.
           EVENT_TYPES: data_stream,data_graph,search_index
 

@@ -109,7 +109,7 @@ its own prefix. Prefer the dedicated bucket the stack creates, or a bucket used 
    | SOQL `SELECT Id, ExternalRecordIdentifier FROM DataStream` | The Data Stream list |
    | SOQL `SELECT Id, DataGraphApiName FROM DataGraph` | The Data Graph list |
    | REST `GET /services/data/v62.0/ssot/search-index` | The Search Index list |
-   | REST `GET /services/data/v62.0/` | The check that the access token is still accepted |
+   | REST `GET /services/data/v62.0/` | The check that the access token is still accepted, made only after a few minutes without events (see [The access token check](#the-access-token-check)) |
    | Pub/Sub API `Subscribe` to `/event/DataStreamStatusEvent`, `/event/MktDataTransformEvent` and `/event/SearchIndexJobStatusEvent` | The job status events |
 
    The quickest way to check the permissions is to [run the collector once by hand](#start-paused-and-run-once-by-hand)
@@ -316,7 +316,7 @@ has the template (`sfdc-run-events.yaml`) and one zip per architecture. CloudFor
 deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy the zip there first.
 
 ```bash
-VERSION=0.2.1
+VERSION=0.3.0
 ARCH=arm64            # or x86_64
 BUCKET=<a bucket of yours in the target region>
 BASE=https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v$VERSION
@@ -374,11 +374,11 @@ provider "aws" {
 }
 
 module "sfdc_run_events" {
-  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.2.1"
+  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.3.0"
 
-  package_version = "0.2.1"
+  package_version = "0.3.0"
   architecture    = "arm64"
-  package_sha256  = "<contents of sfdc-run-events-0.2.1-arm64.zip.sha256, first field>"
+  package_sha256  = "<contents of sfdc-run-events-0.3.0-arm64.zip.sha256, first field>"
 
   salesforce_secret_arn          = "<salesforce secret ARN>"
   monte_carlo_secret_arn         = "<monte carlo secret ARN>"
@@ -401,7 +401,7 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
 `package_sha256`, the module checks the file against it.
 
 ```hcl
-  package_path   = "${path.root}/sfdc-run-events-0.2.1-arm64.zip"
+  package_path   = "${path.root}/sfdc-run-events-0.3.0-arm64.zip"
   package_sha256 = "<expected SHA-256>"
 ```
 
@@ -500,7 +500,7 @@ that version, so mixing releases can leave an alarm that never fires.
 
 **Rolling back** is the same procedure with the previous version. Before you upgrade, keep the
 previous version's template (or module `?ref=`) and leave its zip in your bucket under its key, so
-you can deploy them again. 0.2.0 and 0.2.1 save the same state format (`"version": 1` in
+you can deploy them again. 0.2.0, 0.2.1 and 0.3.0 save the same state format (`"version": 1` in
 `checkpoint.json`), so either can continue from the state the other saved.
 
 ## Pause and resume
@@ -531,11 +531,11 @@ Every release zip has a `.sha256` file next to it, and a build provenance attest
 GitHub Actions.
 
 ```bash
-sha256sum -c sfdc-run-events-0.2.1-arm64.zip.sha256        # Linux
-shasum -a 256 -c sfdc-run-events-0.2.1-arm64.zip.sha256    # macOS
+sha256sum -c sfdc-run-events-0.3.0-arm64.zip.sha256        # Linux
+shasum -a 256 -c sfdc-run-events-0.3.0-arm64.zip.sha256    # macOS
 
 # Proves the zip was built by this repository's release workflow:
-gh attestation verify sfdc-run-events-0.2.1-arm64.zip \
+gh attestation verify sfdc-run-events-0.3.0-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
 ```
@@ -553,11 +553,11 @@ those hosts, download both files on a machine that can reach them and verify off
 
 ```bash
 # On a connected machine: writes sha256:<digest of the zip>.jsonl, and the trust root
-gh attestation download sfdc-run-events-0.2.1-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
+gh attestation download sfdc-run-events-0.3.0-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
 gh attestation trusted-root > trusted_root.jsonl
 
 # On the offline machine, with the zip and both files
-gh attestation verify sfdc-run-events-0.2.1-arm64.zip \
+gh attestation verify sfdc-run-events-0.3.0-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml \
   --bundle "sha256:<digest of the zip>.jsonl" --custom-trusted-root trusted_root.jsonl
@@ -568,7 +568,7 @@ SHA-256 in base64:
 
 ```bash
 aws lambda get-function-configuration --function-name mc-sfdc-run-events --query CodeSha256 --output text
-openssl dgst -sha256 -binary sfdc-run-events-0.2.1-arm64.zip | base64
+openssl dgst -sha256 -binary sfdc-run-events-0.3.0-arm64.zip | base64
 ```
 
 ## Build your own zip
@@ -579,9 +579,9 @@ what runs in your account. You need Python 3.12, `git` and access to PyPI.
 ```bash
 git clone https://github.com/monte-carlo-data/sfdc-data-cloud-run-events.git
 cd sfdc-data-cloud-run-events
-git checkout v0.2.1
+git checkout v0.3.0
 scripts/build.sh            # or: scripts/build.sh arm64
-ls dist/                    # sfdc-run-events-0.2.1-arm64.zip, ...-x86_64.zip and their .sha256 files
+ls dist/                    # sfdc-run-events-0.3.0-arm64.zip, ...-x86_64.zip and their .sha256 files
 ```
 
 Deploy it like a release zip: copy it to your bucket for CloudFormation, or set `package_path` for
@@ -638,22 +638,83 @@ Per org, with the default settings:
 |---|---|
 | Pub/Sub API subscriptions | 3 channels, connected for a few seconds at the start of each minute's run |
 | Events received | One per job status change in Data Cloud, plus a re-delivery if Monte Carlo was unreachable. On its first run, a channel reads every event Salesforce still keeps (about 72 hours), but only events from that run on (less a minute for clock differences) become runs. After Salesforce rejects a saved position (for example after a pause longer than about 72 hours), the channel reads every retained event again and sends them all as runs |
-| REST API calls | 3 list queries every 15 minutes (Data Streams and Data Graphs with SOQL, Search Indexes with the Data Cloud REST API), plus one light call a minute that checks the access token is still accepted before reading (skipped in the minutes that already made a call): about 1,650 calls a day in all when each list fits on one page (see the formula below). No per-job calls |
-| Logins | One OAuth token request when a new function instance starts (AWS replaces instances every few hours), and one more each time Salesforce stops accepting the token, for example when the session reaches the session timeout of the integration user or the app, or is ended elsewhere. Otherwise the token is reused while the instance stays warm. A short session timeout means more logins, and each also costs one retried call |
+| REST API calls | 3 list queries every 15 minutes (Data Streams and Data Graphs with SOQL, Search Indexes with the Data Cloud REST API): 288 calls a day when each list fits on one page. Plus the [access token check](#the-access-token-check), one light call made only when no events have arrived for about 3 minutes, and at most one every 6 minutes whatever the events do: close to none in an org whose jobs send events most minutes, at most 192 a day otherwise. So about 290 to 480 calls a day in all with the defaults, plus a few for each token Salesforce stops accepting (see the formula below). No per-job calls |
+| Logins | One OAuth token request when a new function instance starts (AWS replaces instances every few hours), and one more each time Salesforce stops accepting the token, for example when the session reaches the session timeout of the integration user or the app, or is ended elsewhere. Otherwise the token is reused while the instance stays warm. A short session timeout means more logins, and each also costs one retried call. Logins are OAuth token requests, counted apart from the REST calls above |
 
 **Lists longer than one page.** A SOQL list returns up to 2,000 records per page, and the Search
 Index list one page per call, with the page size Salesforce chooses. Each extra page is one more
 call at every refresh:
 
-    REST calls a day ≈ 1,440 + R × (P − 1) + retried calls
+    REST calls a day ≈ R × P + C + retried calls
 
 - `R` is the number of list refreshes a day: at most 86,400 / `JobRefreshSeconds`, so 96 with the
   default 900 seconds.
 - `P` is the number of pages the three lists take together at each refresh: 3 when each fits on one
   page. For example, 5,000 Data Streams take 3 pages, so with one page each of Data Graphs and
-  Search Indexes, `P` is 5 and the total is about 1,440 + 96 × 4 = 1,824 calls a day.
+  Search Indexes, `P` is 5 and the lists take 96 × 5 = 480 calls a day.
+- `C` is the number of token checks: 0 when `TokenCheckIntervalSeconds` is 0. Otherwise it depends
+  on how often events arrive, since events show the token is valid: close to 0 when events arrive
+  most minutes. It is never more than one check every m minutes between list refreshes, where
+  m = ⌊(`TokenCheckIntervalSeconds` + 30) / 60⌋ + 1 (6 with the default 300; see
+  [The access token check](#the-access-token-check)), so at most
+  R × ⌊(`JobRefreshSeconds` / 60 − 1) / m⌋ a day: 192 with the defaults, whatever the events do.
 - Retried calls: one for each call that Salesforce refused with an expired or revoked token and the
   collector made again after logging in.
+
+### The access token check
+
+Salesforce can stop accepting the collector's access token before it expires, for example when the
+session reaches its timeout or is ended elsewhere. The Pub/Sub API doesn't report this as an error:
+the subscription simply receives no events. Only a REST call shows that the token was refused, so
+the collector then logs in again and reads in the same run. No event is lost while this lasts: the
+saved position doesn't move, and the events are read once a new token is in use.
+
+The collector keeps the token while its function instance stays warm, and before reading makes
+one light REST call (`GET /services/data/v62.0/`) unless one of these shows that Salesforce still
+accepts it:
+
+- events received from the Pub/Sub API within `TokenCheckAfterSilenceSeconds` /
+  `token_check_after_silence_seconds` (default 120);
+- a login, a check or a job list refresh within `TokenCheckIntervalSeconds` /
+  `token_check_interval_seconds` (default 300). This holds whatever the events do, so there is at
+  most one check per interval.
+
+Each sign is dated at the start of the run that saw it, and each setting is given 30 more seconds,
+so a run that starts a few seconds early or late doesn't move a check. With runs a minute apart, a
+setting of `x` seconds puts the check in the ⌊(x + 30) / 60⌋ + 1st minute. With the defaults, the
+token is checked in the third minute without events, unless a check, login or list refresh is less
+than 6 minutes old, and then about every 6 minutes while no events arrive. A run that starts more
+than about 15 seconds off its minute can move a check one minute earlier or later. A silence
+longer than the interval (for example 3600 / 300) means no check for the whole silence after any
+events; without events, the token is still checked every interval. A check that finds the token
+refused logs in again, and the run reads with the new token.
+
+The settings trade REST calls for how quickly runs resume after Salesforce stops accepting the
+token. Estimates computed from this rule, with the default 15-minute list refresh, each list on one
+page and runs a minute apart, not counting the calls a refused token costs:
+
+| Settings (silence / interval) | REST calls a day, events most minutes | REST calls a day, at most (any event pattern) | Delay before runs are read again after the token is refused |
+|---|---|---|---|
+| `120` / `300` (defaults) | about 290 | about 480 | 3 to 6 minutes after events stop: up to 6 when a check or list refresh ran just before |
+| `120` / `120` | about 290 | about 670 | about 3 minutes |
+| `300` / `300` | about 290 | about 480 | about 6 minutes |
+| any / `0` (never check) | about 290 | about 290 | up to the list refresh interval (15 minutes) |
+
+A refused token also costs one login and one retried call, whatever the setting. If the Pub/Sub API
+itself refuses the token with an authentication error, the collector logs in again and reads in the
+same run without waiting for the check. It doesn't do so for a token less than 5 minutes old: if a
+new login doesn't cure the refusal, the collector logs in at most once every 5 minutes.
+
+How often Salesforce stops accepting a token early depends on the org: the session timeout of the
+integration user or the connected app, and other sessions of the same user. Other integrations that
+sign in as the same Salesforce user can end the collector's session. If the collector's
+integration user is shared with other integrations, give the collector a user of its own.
+
+**Pub/Sub API calls and the daily API request limit.** Salesforce documents the daily API request
+limit as covering the REST, SOAP, Bulk and Bulk 2.0 APIs and most Connect REST APIs, and documents
+event delivery allocations for the Pub/Sub API. It doesn't say whether Pub/Sub API calls
+(`Subscribe`, `GetSchema`) count toward the daily API request limit. The REST call counts on this
+page don't include them.
 
 **Platform event allocation.** Check with Salesforce whether deliveries of the three standard
 events count against your org's platform event delivery allocation. The collector receives each
@@ -685,6 +746,23 @@ filter msg = "invocation summary"
 
 If several collectors share the log group, add `| filter extra.lambda_function = "<function name>"`
 after the first line.
+
+**The token check in each run.** The `invocation summary` line of a run that reached reading also
+says what it decided about the [access token check](#the-access-token-check):
+
+| Field under `extra.summary` | Meaning |
+|---|---|
+| `token_check` | `skipped_events_recent`: events within the silence prove the token. `skipped_capped`: the silence was reached, but a check, login or list refresh made before it is within the interval, so the check waits. `skipped_rest_recent`: a check, login or list refresh made during the silence is within the interval. `checked_after_silence`: the first check after events stopped. `checked_interval`: a later check, or one with no events since the function instance started. `off`: `TokenCheckIntervalSeconds` is 0 |
+| `token_check_result` | Only when a check ran: `accepted`, `rejected` (Salesforce refused the token; the collector logged in again), `throttled` (API request limit reached), `no_time`, `failed` (another error; also counted in `errors.token_check`) or `login_failed` |
+| `seconds_since_events`, `seconds_since_check`, `seconds_since_login` | Age, at the start of the run, of the last events read, the last REST answer (check or list refresh) and the last login. `null` when unknown, for example in the first run of a new function instance |
+
+Decisions per hour:
+
+```
+filter msg = "invocation summary" and ispresent(extra.summary.token_check)
+| stats count(*) as runs by bin(1h) as hour, extra.summary.token_check as decision, extra.summary.token_check_result as result
+| sort hour desc
+```
 
 ## Cost
 
@@ -779,8 +857,10 @@ with a `level` and a `msg`.
 | Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
 | Throttles alarm | Invocations couldn't start because the previous one was still running (each waits up to 60 s, then is dropped), or the emergency stop is on. Occasional throttles are harmless; the next run catches up |
 | A log line about a gap in a channel | The saved position was older than Salesforce keeps events (about 72 hours; for example after a long pause or outage). The collector re-reads every event Salesforce still keeps; runs older than that are missing in Monte Carlo, and a finished run can show as in progress until its end event is read again |
-| `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
-| `errors.token_check` in the invocation summary | The token check before reading failed for a reason other than a rejected token (network, timeout, Salesforce error). The run reads with the token it has; repeated counts point to a network or Salesforce problem |
+| `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. Runs read in the minutes before were delayed by a few minutes (see [The access token check](#the-access-token-check)). A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
+| `auth.token_rejected_pubsub` and `errors.pubsub_internal` in most runs, with `pubsub rejected a new access token` warnings | The Pub/Sub API refuses even a new token. Salesforce documents this error for sessions locked to the IP address they started from (Setup, Session Settings, *Lock sessions to the IP address from which they originated*): the function's outbound IP address can change between calls. Turn that setting off for the integration user's sessions, or ask Salesforce support. The collector keeps its position and logs in at most once every 5 minutes meanwhile |
+| `errors.token_check` in the invocation summary | The [access token check](#the-access-token-check) failed for a reason other than a rejected token (network, timeout, Salesforce error). The run reads with the token it has; repeated counts point to a network or Salesforce problem |
+| Runs arrive in Monte Carlo several minutes late from time to time, with no error | Usually a token Salesforce stopped accepting, found by the next [access token check](#the-access-token-check) or list refresh (an `auth.token_rejected_rest` count and `token_check_result` `rejected` in the run that caught up; see "The token check in each run" under [The access token check](#the-access-token-check)). Lower `TokenCheckAfterSilenceSeconds` or `TokenCheckIntervalSeconds` to find it sooner, at the cost of more REST calls |
 | `errors.event_processing` in the invocation summary | An event couldn't be turned into a run (for example a malformed or unexpected payload). The collector skips that event and goes on with the rest, so that run may be missing or stay in progress in Monte Carlo. The ERROR line `could not build runs from an event; skipping it` names the channel, the event's replay id and the error type (not the event's content); send it to Monte Carlo support. The errors alarm doesn't fire for this, because the invocation still succeeds |
 | `"status": "read_error"` in the invocation summary, with a `subscription ended with an error` warning; counters such as `errors.pubsub_unavailable` | Reading a channel ended with an error: `read_errors` names the channel and the gRPC status Salesforce returned (for example `UNAVAILABLE`, when the Pub/Sub API is briefly unavailable). The channel keeps its saved position and the next run reads it again, so an occasional one is harmless. If it repeats in every run, check outbound access to `api.pubsub.salesforce.com` on port 7443, and, for `PERMISSION_DENIED`, the integration user's Read access to the platform events |
 | `errors.unknown_status` in the invocation summary, with a `unknown run status` warning | Salesforce sent a run status this version doesn't know. The run is kept as in progress and the warning names the job and the status; upgrade the collector or tell Monte Carlo support |
@@ -806,6 +886,8 @@ with a `level` and a `msg`.
 | `FunctionName` | `function_name` | `mc-sfdc-run-events` | Function, schedule and alarm names |
 | `ScheduleState` | `schedule_enabled` | `ENABLED` / `true` | Pause or resume |
 | `JobRefreshSeconds` | `job_refresh_seconds` | `900` | Job list refresh interval (minimum 300) |
+| `TokenCheckAfterSilenceSeconds` | `token_check_after_silence_seconds` | `120` | Check the Salesforce access token with one REST call once no events have arrived for this long, plus 30 seconds: about 3 minutes with the default (see [The access token check](#the-access-token-check)) |
+| `TokenCheckIntervalSeconds` | `token_check_interval_seconds` | `300` | At most one check per this long, plus 30 seconds, after the last check, login or list refresh, whatever the events do: about every 6 minutes with the default; `0` never checks it |
 | `StateBucketName` | `state_bucket_name` | create one | Existing bucket for state |
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |

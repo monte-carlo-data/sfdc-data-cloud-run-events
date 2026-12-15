@@ -10,7 +10,9 @@ EARLIEST: Pub/Sub only reveals a position with an event or a keep-alive (sent wi
 one-minute reader starting at LATEST would miss everything published between invocations. The
 handler decides which retained events are too old to become runs.
 
-Errors handled here: an invalid or expired replay id resubscribes from EARLIEST and logs it; UNAUTHENTICATED logs in again once; RESOURCE_EXHAUSTED stops the reader and is
+Errors handled here: an invalid or expired replay id resubscribes from EARLIEST and logs it; a
+refused token (UNAUTHENTICATED, or INTERNAL with the ``auth.error`` code Salesforce documents for a
+session it no longer accepts) logs in again once; RESOURCE_EXHAUSTED stops the reader and is
 reported to the handler, which pauses reading.
 """
 
@@ -40,6 +42,8 @@ from .counters import Counters
 from .sfdc import SalesforceClient
 
 PUBSUB_ENDPOINT = "api.pubsub.salesforce.com:7443"
+# Error code Pub/Sub sends, with status INTERNAL, for a session Salesforce no longer accepts.
+AUTH_ERROR_CODE = "sfdc.platform.eventbus.grpc.service.auth.error"
 FETCH_BATCH = 100
 # Stop asking Salesforce for more while this many events wait to be processed.
 MAX_BUFFERED_EVENTS = 2000
@@ -57,6 +61,23 @@ def new_channel() -> grpc.Channel:
 
 def new_stub(channel: grpc.Channel):
     return pb2_grpc.PubSubStub(channel)
+
+
+def _token_refused(e: grpc.RpcError) -> bool:
+    """True when Pub/Sub refused the access token (it is then worth logging in again)."""
+    code = e.code()
+    if code == grpc.StatusCode.UNAUTHENTICATED:
+        return True
+    if code != grpc.StatusCode.INTERNAL:
+        return False
+    texts = [e.details() or ""]
+    trailing = getattr(e, "trailing_metadata", None)
+    if callable(trailing):
+        try:
+            texts += [str(v) for _, v in (trailing() or ())]
+        except Exception:  # noqa: BLE001 - metadata is optional
+            pass
+    return any(AUTH_ERROR_CODE in t for t in texts)
 
 
 class ChannelReader(threading.Thread):
@@ -115,12 +136,16 @@ class ChannelReader(threading.Thread):
                 code, details = e.code(), e.details() or ""
                 if self.cancelled or code == grpc.StatusCode.CANCELLED:
                     return
-                if code == grpc.StatusCode.UNAUTHENTICATED and not auth_retried:
+                if _token_refused(e) and not auth_retried:
                     auth_retried = True
                     self.counters.inc("auth", "token_rejected_pubsub")
-                    self.sfdc.invalidate(self._access_token)
-                    log.warning("pubsub rejected the access token; logging in again", extra={"topic": self.topic})
-                    continue
+                    if self.sfdc.pubsub_refused(self._access_token):
+                        log.warning("pubsub rejected the access token; logging in again", extra={"topic": self.topic})
+                        continue
+                    log.warning(
+                        "pubsub rejected a new access token; not logging in again for a few minutes",
+                        extra={"topic": self.topic},
+                    )
                 if code == grpc.StatusCode.INVALID_ARGUMENT and "replay" in details.lower() and not replay_retried:
                     replay_retried = True
                     self.counters.inc("errors", "replay_id_invalid")

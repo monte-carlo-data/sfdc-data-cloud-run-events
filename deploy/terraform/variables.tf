@@ -3,7 +3,7 @@
 variable "package_version" {
   description = "Release to deploy. With package_path unset, the module downloads this release's zip from GitHub."
   type        = string
-  default     = "0.2.1"
+  default     = "0.3.0"
 
   validation {
     condition     = can(regex("^\\d+\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$", var.package_version))
@@ -139,6 +139,28 @@ variable "job_refresh_seconds" {
   validation {
     condition     = var.job_refresh_seconds >= 300
     error_message = "job_refresh_seconds must be at least 300."
+  }
+}
+
+variable "token_check_after_silence_seconds" {
+  description = "Check the Salesforce access token with one REST call once no events have arrived for this many seconds plus 30."
+  type        = number
+  default     = 120
+
+  validation {
+    condition     = var.token_check_after_silence_seconds >= 0
+    error_message = "token_check_after_silence_seconds must be 0 or more."
+  }
+}
+
+variable "token_check_interval_seconds" {
+  description = "Check the Salesforce access token at most once per this many seconds plus 30 after the last check, login or job list refresh, whatever the events do. 0 never checks it; a token Salesforce stops accepting is then replaced at the next job list refresh."
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.token_check_interval_seconds >= 0
+    error_message = "token_check_interval_seconds must be 0 or more."
   }
 }
 

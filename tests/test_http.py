@@ -9,9 +9,9 @@ import pytest
 
 from app import pusher as pusher_module
 from app import sfdc as sfdc_module
-from app.counters import Counters
 from app.pusher import Pusher, PushError
 from app.sfdc import BudgetExceeded, SalesforceAuthError, SalesforceClient, SalesforceLimitError
+from tests.fakes import FakeClock
 
 SECRET = {
     "connect_args": {
@@ -249,48 +249,161 @@ def test_rest_call_after_a_slow_login_respects_the_deadline(fake_urlopen, monkey
     assert client.counters.get("rest_calls", "soql_DataStream") == 0
 
 
+def _root_calls(fake) -> int:
+    return sum(r.full_url.endswith(f"/{sfdc_module.API_VERSION}/") for r, _ in fake.requests)
+
+
+CHECK = {"silence_seconds": 120, "interval_seconds": 300}
+
+
 def test_check_token_refuses_a_dead_token_and_logs_in_again(fake_urlopen):
-    fake = fake_urlopen([(200, {}), (401, [{"errorCode": "INVALID_SESSION_ID"}]), (200, {})])
-    client = SalesforceClient(SECRET)
+    fake = fake_urlopen([(401, [{"errorCode": "INVALID_SESSION_ID"}]), (200, {})])
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
     client.token()
-    client.counters = Counters()  # a new invocation
-    client.check_token()
-    assert fake.requests[-1][0].full_url.endswith(f"/services/data/{sfdc_module.API_VERSION}/")
-    assert fake.tokens == 1
-    client.counters = Counters()
-    client.check_token()
-    assert fake.tokens == 2
+    clock.advance(331)  # the login no longer counts: 300 s and the 30 s margin
+    assert client.check_token(**CHECK) == "checked_interval"
+    assert _root_calls(fake) == 2 and fake.tokens == 2
     assert client.counters.get("auth", "token_rejected_rest") == 1
     assert client.counters.get("rest_calls", "token_check") == 2
+    assert client.check_token(**CHECK) == "skipped_rest_recent"  # the new login counts as a check
 
 
-def test_check_token_is_skipped_when_this_invocation_already_used_the_token(fake_urlopen):
-    fake = fake_urlopen([(200, {"records": []})])
+def test_check_is_due_after_the_silence_or_the_interval(fake_urlopen):
+    fake = fake_urlopen([(200, {"records": []}), (200, {})])
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
+    client.token()
+    assert client.check_token(**CHECK) == "skipped_rest_recent"  # just logged in
+    clock.advance(330)
+    assert client.check_token(**CHECK) == "skipped_rest_recent"
+    client.soql("SELECT Id FROM DataStream", "soql_DataStream")
+    clock.advance(330)
+    assert client.check_token(**CHECK) == "skipped_rest_recent"  # the REST call 330 s ago
+    client.mark_alive()  # Pub/Sub delivered events
+    clock.advance(150)
+    assert client.check_token(**CHECK) == "skipped_events_recent"
+    clock.advance(1)  # 151 s of silence, and the REST call is 481 s old
+    assert _root_calls(fake) == 0
+    assert client.check_token(**CHECK) == "checked_after_silence"
+    assert _root_calls(fake) == 1
+
+
+def test_proof_ages_follow_the_wall_clock_not_the_monotonic_clock(fake_urlopen, monkeypatch):
+    """A frozen Lambda environment may not advance time.monotonic() between invocations."""
+    fake = fake_urlopen([(200, {})])
+    wall = [1_800_000_000.0]
+    monkeypatch.setattr(sfdc_module.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(sfdc_module.time, "time", lambda: wall[0])
     client = SalesforceClient(SECRET)
     client.token()
-    client.check_token()  # just logged in: nothing to check
-    client.soql("SELECT Id FROM DataStream", "soql_DataStream")
-    client.check_token()  # a REST call already succeeded with this token
-    assert not any(r.full_url.endswith(f"/{sfdc_module.API_VERSION}/") for r, _ in fake.requests)
+    client.begin_run()
+    client.mark_alive()
+    wall[0] += 400
+    client.begin_run()
+    assert client.check_token(**CHECK) == "checked_after_silence"
+    assert _root_calls(fake) == 1
+
+
+def test_proofs_are_dated_at_the_start_of_their_run(fake_urlopen):
+    fake_urlopen()
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
+    client.begin_run()
+    start = clock.now
+    clock.advance(40)  # events read 40 s into the run
+    client.mark_alive()
+    assert client.events_at == start
+
+
+def test_a_clock_that_went_back_proves_nothing(fake_urlopen):
+    fake_urlopen()
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
+    client.token()
+    client.mark_alive()
+    clock.advance(-60)
+    assert client.check_due(**CHECK) is True
+    assert client.token_age() is None
+
+
+def test_a_login_after_the_events_counts_for_the_interval(fake_urlopen):
+    fake_urlopen()
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
+    client.mark_alive()
+    clock.advance(60)
+    client.token()  # a new login a minute after the last events
+    clock.advance(330)
+    assert client.check_due(**CHECK) is False
+    clock.advance(1)
+    assert client.check_due(**CHECK) is True
 
 
 def test_a_refused_request_other_than_401_still_proves_the_token(fake_urlopen):
     fake = fake_urlopen([(400, [{"errorCode": "MALFORMED_QUERY"}])])
-    client = SalesforceClient(SECRET)
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
     client.token()
-    client.counters = Counters()  # a new invocation
+    clock.advance(600)
     with pytest.raises(RuntimeError, match="HTTP 400"):
         client.soql("SELECT Id FROM DataStream", "soql_DataStream")
-    client.check_token()
-    assert not any(r.full_url.endswith(f"/{sfdc_module.API_VERSION}/") for r, _ in fake.requests)
+    client.check_token(**CHECK)
+    assert _root_calls(fake) == 0
 
 
 def test_a_server_error_does_not_prove_the_token(fake_urlopen):
     fake = fake_urlopen([(503, {"message": "maintenance"}), (200, {})])
-    client = SalesforceClient(SECRET)
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
     client.token()
-    client.counters = Counters()  # a new invocation
+    clock.advance(600)
     with pytest.raises(RuntimeError, match="HTTP 503"):
         client.soql("SELECT Id FROM DataStream", "soql_DataStream")
-    client.check_token()
-    assert fake.requests[-1][0].full_url.endswith(f"/{sfdc_module.API_VERSION}/")
+    client.check_token(**CHECK)
+    assert _root_calls(fake) == 1
+
+
+def test_a_pubsub_refusal_replaces_the_token_only_once_it_is_old_enough(fake_urlopen):
+    fake_urlopen()
+    clock = FakeClock()
+    client = SalesforceClient(SECRET, clock=clock)
+    first = client.token()["access_token"]
+    assert client.pubsub_refused(first) is False  # just logged in: a new login would not help yet
+    assert client.token()["access_token"] == first
+    clock.advance(sfdc_module.PUBSUB_RELOGIN_MIN_TOKEN_AGE_SECONDS)
+    assert client.pubsub_refused(first) is True
+    second = client.token()["access_token"]
+    assert second != first
+    assert client.pubsub_refused(first) is True  # another channel already replaced it: retry, no new login
+    assert client.token()["access_token"] == second
+
+
+def _checks_a_day(events_every_minutes: int | None, silence=120, interval=300) -> tuple[int, int]:
+    """Token checks and list refreshes in a day of runs a minute apart, lists refreshed every 15."""
+    clock = FakeClock()
+    proofs = sfdc_module.TokenProofs(clock)
+    proofs.begin_run()
+    proofs.mark_login()
+    checks = refreshes = 0
+    for minute in range(1, 1441):
+        clock.advance(60)
+        proofs.begin_run()
+        if minute % 15 == 0:
+            refreshes += 1
+            proofs.mark_rest()
+        if proofs.check_due(silence, interval):
+            checks += 1
+            proofs.mark_rest()
+        if events_every_minutes and minute % events_every_minutes == 0:
+            proofs.mark_alive()
+    return checks, refreshes
+
+
+@pytest.mark.parametrize("every", [None, 1, 2, 3, 4, 5, 6, 10, 30])
+def test_with_the_defaults_no_event_pattern_costs_more_than_192_checks_a_day(every):
+    checks, refreshes = _checks_a_day(every)
+    assert refreshes == 96
+    assert checks <= 192  # so at most 192 + 3 x 96 = 480 REST calls a day with one-page lists
+    if every in (1, 2):
+        assert checks == 0  # events most minutes prove the token
