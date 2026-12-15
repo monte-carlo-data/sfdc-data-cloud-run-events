@@ -219,8 +219,11 @@ class _Invocation:
         }
         # Per channel: when it was last read to its end, as of the committed position (absent in
         # checkpoints saved by earlier versions: an expired replay id is then reported as a gap).
+        saved_read_at = checkpoint.get("read_at")
         self.read_at: dict[str, float] = {
-            t: ts for t, v in (checkpoint.get("read_at") or {}).items() if t in enabled and (ts := _ts(v)) is not None
+            t: ts
+            for t, v in (saved_read_at if isinstance(saved_read_at, dict) else {}).items()
+            if t in enabled and (ts := _ts(v)) is not None
         }
         self.committed = _copy(self._state())  # the state the saved checkpoint stands for
         self.last_saved = _copy(self.committed) if checkpoint else None
@@ -669,12 +672,23 @@ class _Invocation:
         saved was published after that subscription started. A read stopped by the budget or an error
         proves nothing (unread events can be older). Saved with the positions only: a failed push keeps
         the committed time with the committed positions.
+
+        A silent read of a saved replay id only keeps a read time that is still trusted fresh. With no
+        trusted read time (none saved, older than the threshold, or in the future) it needs proof that
+        the position was valid: after a long pause Salesforce may not answer on an expired position at
+        once, and arming the time then would report the gap found later as "no events missed".
         """
+        from .pubsub import QUIET_EXPIRY_MAX_SECONDS
+
         for r in self.readers:
             if not r.caught_up or r.error or r.resource_exhausted or r.subscribed_at is None:
                 continue
             saved = self.read_at.get(r.topic)
-            if saved is None or not 0 <= r.subscribed_at - saved < READ_AT_REFRESH_SECONDS:
+            age = r.subscribed_at - saved if saved is not None else None
+            trusted = age is not None and 0 <= age < QUIET_EXPIRY_MAX_SECONDS
+            if not trusted and not r.position_proven:
+                continue
+            if age is None or not 0 <= age < READ_AT_REFRESH_SECONDS:
                 self.read_at[r.topic] = r.subscribed_at
 
     def _read_loop(self, out: queue.Queue, read_end: float) -> str:

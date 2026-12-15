@@ -56,10 +56,13 @@ MAX_BUFFERED_EVENTS = 2000
 # retention, every such event is still retained and reading from EARLIEST collects it: no gap.
 # 48 h, not 72 h, so a real gap is never reported as "no events missed": 24 h of margin under the
 # documented retention covers a retention shorter than documented and the ways a read can end "at the
-# end" without being there (an access token Salesforce stopped honouring delivers nothing until the token
-# check or a new function instance replaces it; a slow first delivery looks like a quiet channel). A
+# end" without being there (an access token Salesforce stopped honouring delivers nothing until a REST
+# call finds it: the token check, the job list refresh every 15 minutes by default, which also runs with
+# the token check off, or a new function instance; a slow first delivery looks like a quiet channel). A
 # collector that runs every minute reads within minutes, so the margin only matters after a pause
-# between 48 h and 72 h, which is then reported as a possible gap.
+# between 48 h and 72 h, which is then reported as a possible gap. A read that delivers nothing only
+# keeps an existing read time fresh: starting one needs proof that the position was valid (see
+# ``ChannelReader.position_proven``).
 QUIET_EXPIRY_MAX_SECONDS = 48 * 3600
 log = logging.getLogger(__name__)
 
@@ -121,6 +124,7 @@ class ChannelReader(threading.Thread):
         self.last_activity: float | None = None
         self.received_any = False
         self.subscribed_at: float | None = None  # epoch seconds of the current subscription
+        self.from_position = False  # the current subscription started from a saved replay id
         # Outcome, read by the handler after the thread ends.
         self.caught_up = False  # stopped by the handler because the channel was read to its end
         self.replay_reset = False  # the saved replay id was rejected; it must not be reused
@@ -137,6 +141,16 @@ class ChannelReader(threading.Thread):
         """Stop a channel the handler found read to its end."""
         self.caught_up = True
         self.cancel()
+
+    @property
+    def position_proven(self) -> bool:
+        """True when the current subscription shows its starting position was still valid.
+
+        From EARLIEST there is no position to lose. From a saved replay id, any response (events, or a
+        keep-alive, which Pub/Sub sends only on a stream it serves from that position) means Salesforce
+        accepted the position; silence does not, since an expired position may go unanswered for a while.
+        """
+        return not self.from_position or self.received_any
 
     @property
     def cancelled(self) -> bool:
@@ -244,6 +258,7 @@ class ChannelReader(threading.Thread):
         self.counters.inc("grpc_calls", "subscribe")
         self.connected_at = self.last_activity = time.monotonic()
         self.subscribed_at = time.time()
+        self.from_position = self.replay_id is not None
         self.received_any = False
         log.info("subscribed", extra={"topic": self.topic, "from": "replay_id" if self.replay_id else "EARLIEST"})
         try:
