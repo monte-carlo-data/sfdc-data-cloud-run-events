@@ -99,8 +99,7 @@ its own prefix. Prefer the dedicated bucket the stack creates, or a bucket used 
    - **Read** on the platform events `DataStreamStatusEvent`, `MktDataTransformEvent` and
      `SearchIndexJobStatusEvent` (this is what lets the user subscribe to them).
    - Read access to Data Streams, Data Graphs and Search Indexes in Data Cloud (the same access
-     Monte Carlo's Data Cloud connection needs to list them), in every dataspace whose jobs you
-     want runs for.
+     Monte Carlo's Data Cloud connection needs to list them).
 
    With these permissions, the user must be able to make the calls below. They are the only calls
    the collector makes to Salesforce:
@@ -154,8 +153,10 @@ different identifier. **With a wrong UUID, Monte Carlo accepts every push but ig
 collector logs no error, the push-stalled alarm stays quiet, and no runs ever appear in Monte Carlo.
 
 The Monte Carlo UI doesn't show the ETL container UUID. Get it from the Monte Carlo API with the
-`getEtlContainers` query. It needs a Monte Carlo **API key** whose user can view integrations. The
-ingestion key above is refused for this query.
+`getEtlContainers` query. It needs a Monte Carlo **API key** allowed to view integrations. The
+ingestion key above is refused for this query. The commands below use the default API endpoint,
+`https://api.getmontecarlo.com/graphql`; if your Monte Carlo instance has its own, use that
+(for `pycarlo`, set `MCD_API_ENDPOINT`).
 
 ```bash
 curl -s https://api.getmontecarlo.com/graphql \
@@ -254,8 +255,8 @@ rm salesforce-secret.json
 ```
 
 **Salesforce (client credentials),** instead of the above if your app uses the client credentials
-flow: replace `username` and `private_key` with the app's consumer secret. The token request then
-goes to your My Domain, and `SalesforceLoginUrl` / `salesforce_login_url` is not used.
+flow: replace `username` and `private_key` with the app's consumer secret.
+`SalesforceLoginUrl` / `salesforce_login_url` is not used with this flow.
 
 ```json
 {
@@ -522,8 +523,9 @@ gh attestation verify sfdc-run-events-0.2.1-arm64.zip \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
 ```
 
-`gh attestation verify` needs the [GitHub CLI](https://cli.github.com/) 2.97.0 or later: older
-versions don't match `--signer-workflow` strictly. `--signer-workflow` checks that the attestation
+`gh attestation verify` needs the [GitHub CLI](https://cli.github.com/) 2.97.0 or later (older
+versions don't match `--signer-workflow` strictly), logged in to any GitHub account
+(`gh auth login`, or a token in `GH_TOKEN`). `--signer-workflow` checks that the attestation
 was made by the release workflow, not only by some workflow of the repository. A successful check
 exits with status 0.
 
@@ -638,7 +640,9 @@ call at every refresh:
 
 **Platform event allocation.** Check with Salesforce whether deliveries of the three standard
 events count against your org's platform event delivery allocation. The collector receives each
-event once (again only after a failed push or a rejected position, as above). Salesforce reports
+new event once, plus the events it reads again: the retained history each channel reads on its
+first run, the events after the saved position when a run fails, times out or can't push to
+Monte Carlo, and every retained event after Salesforce rejects a saved position. Salesforce reports
 its own count in `GET /services/data/v62.0/limits` (`DailyDeliveredPlatformEvents`) and in the
 `PlatformEventUsageMetric` object.
 
