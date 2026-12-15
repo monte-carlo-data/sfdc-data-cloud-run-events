@@ -53,6 +53,11 @@ ANCHOR_MARGIN_MS = 60 * 1000
 # it is this much older: otherwise every quiet invocation would write the checkpoint. A saved time that
 # is too old only makes an expired replay id look like a possible gap (see pubsub.QUIET_EXPIRY_MAX_SECONDS).
 READ_AT_REFRESH_SECONDS = 3600.0
+# A read that receives nothing proves nothing about its position, so it only refreshes a read time that
+# shows the collector kept running (younger than this: the hourly refresh always is). After a longer
+# pause the position may have expired silently; the time from before the pause is kept until a read
+# proves the position, so a later rejection is measured from the last read before the pause.
+CONTINUOUS_READ_SECONDS = 2 * READ_AT_REFRESH_SECONDS
 DEFAULT_TIMEOUT_SECONDS = 50.0  # when there is no Lambda context (local runs)
 SAFETY_SECONDS = 5.0  # finish this long before the Lambda timeout
 PUSH_RESERVE_SECONDS = 10.0  # stop reading this long before the hard deadline to push and save
@@ -669,25 +674,28 @@ class _Invocation:
         """Record when each channel read to its end without an error was subscribed.
 
         Only for a pass that handled everything it read: then every event after the position about to be
-        saved was published after that subscription started. A read stopped by the budget or an error
-        proves nothing (unread events can be older). Saved with the positions only: a failed push keeps
-        the committed time with the committed positions.
+        saved was published after that subscription started. Saved with the positions only: a failed
+        push keeps the committed time with the committed positions.
 
-        A silent read of a saved replay id only keeps a read time that is still trusted fresh. With no
-        trusted read time (none saved, older than the threshold, or in the future) it needs proof that
-        the position was valid: after a long pause Salesforce may not answer on an expired position at
-        once, and arming the time then would report the gap found later as "no events missed".
+        A read stopped by the budget after receiving something drops the time: the position may be inside
+        a backlog of older events (also after a read from EARLIEST that only looked complete). One that
+        received nothing keeps it unchanged (a busy channel can use up the budget before a quiet one is
+        found drained). A read that receives nothing on a
+        saved position only refreshes a time younger than ``CONTINUOUS_READ_SECONDS``; any other time
+        changes only on a read that proves its position (``ChannelReader.position_proven``).
         """
-        from .pubsub import QUIET_EXPIRY_MAX_SECONDS
-
         for r in self.readers:
-            if not r.caught_up or r.error or r.resource_exhausted or r.subscribed_at is None:
+            if r.error or r.resource_exhausted or r.subscribed_at is None:
+                continue
+            if not r.caught_up:
+                if r.received_any:
+                    self.read_at.pop(r.topic, None)
                 continue
             saved = self.read_at.get(r.topic)
             age = r.subscribed_at - saved if saved is not None else None
-            trusted = age is not None and 0 <= age < QUIET_EXPIRY_MAX_SECONDS
-            if not trusted and not r.position_proven:
-                continue
+            running = age is not None and 0 <= age < CONTINUOUS_READ_SECONDS
+            if not running and not r.position_proven:
+                continue  # keep the time from before a pause (or none) until the position is proven
             if age is None or not 0 <= age < READ_AT_REFRESH_SECONDS:
                 self.read_at[r.topic] = r.subscribed_at
 

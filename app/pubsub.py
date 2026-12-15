@@ -61,8 +61,9 @@ MAX_BUFFERED_EVENTS = 2000
 # the token check off, or a new function instance; a slow first delivery looks like a quiet channel). A
 # collector that runs every minute reads within minutes, so the margin only matters after a pause
 # between 48 h and 72 h, which is then reported as a possible gap. A read that delivers nothing only
-# keeps an existing read time fresh: starting one needs proof that the position was valid (see
-# ``ChannelReader.position_proven``).
+# keeps a read time fresh while the collector runs; starting one, or moving one from before a pause,
+# needs proof that the position was valid (see ``ChannelReader.position_proven`` and the handler's
+# ``_record_read_at``).
 QUIET_EXPIRY_MAX_SECONDS = 48 * 3600
 log = logging.getLogger(__name__)
 
