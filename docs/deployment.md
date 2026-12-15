@@ -133,13 +133,14 @@ its own prefix. Prefer the dedicated bucket the stack creates, or a bucket used 
 
 ### Monte Carlo
 
-- A **Salesforce Data Cloud connection with ETL job collection enabled**. The collector adds runs
-  to the jobs Monte Carlo already lists for that connection.
+- A **Salesforce Data Cloud connection with ETL job collection enabled**, on one connection per
+  Salesforce org. The collector adds runs to the jobs Monte Carlo already lists for that
+  connection.
 - A **Monte Carlo ingestion key** (an API key with the Ingestion scope). Your Monte Carlo contact
   can help you create it. If the key is limited to specific resources, the ETL container's UUID
   (below) must be one of them: Monte Carlo refuses a push for any other resource with HTTP 403,
-  `Resource not authorized for this integration key`. A key limited to the integration's own UUID
-  is refused.
+  `Resource not authorized for this integration key`. A key limited to the integration's UUID
+  alone is refused.
 - The **UUID of the connection's ETL container** in Monte Carlo: the Salesforce Data Cloud ETL
   container Monte Carlo creates when you enable ETL job collection on the connection. See
   [Find the ETL container UUID](#find-the-etl-container-uuid). It is **not** the UUID shown on the
@@ -158,8 +159,8 @@ logs no error, the push-stalled alarm stays quiet, and no runs ever appear in Mo
 
 The Monte Carlo UI doesn't show the ETL container UUID. Get it from the Monte Carlo API with the
 `getEtlContainers` query. It needs a Monte Carlo **API key** (not the ingestion key, which the API
-refuses with HTTP 403) whose permissions include access to integration settings. The commands below use the default API endpoint,
-`https://api.getmontecarlo.com/graphql`; if your Monte Carlo instance has its own, use that
+refuses with HTTP 403) whose permissions include access to integration settings. The commands
+below use the default API endpoint, `https://api.getmontecarlo.com/graphql`; if your Monte Carlo instance has its own, use that
 (for `pycarlo`, set `MCD_API_ENDPOINT`).
 
 ```bash
@@ -194,11 +195,23 @@ for container in Client()(QUERY).get_etl_containers:
             print(container.uuid, container.name, "| integration:", connection.warehouse.name, connection.warehouse.uuid)
 ```
 
-Take the `uuid` of the container whose `type` is `SALESFORCE_DATA_CLOUD`. If you see none, ETL job
-collection isn't enabled on the connection yet. If you see several (one per Salesforce Data Cloud
-connection with ETL job collection), pick the one whose `connections[].warehouse.uuid` is the UUID
-shown on the page of the integration for this Salesforce org (`warehouse.name` is the integration's
-name). Deploy one collector per org, each with its own container's UUID.
+Take the `uuid` of the container whose `type` is `SALESFORCE_DATA_CLOUD`. Monte Carlo creates one
+such container for each Salesforce Data Cloud connection on which ETL job collection is enabled, and
+`connections[].uuid` is that connection. If you see none, ETL job collection isn't enabled yet.
+
+If you see several, pick the one for this Salesforce org's connection:
+
+- `connections[].warehouse` is the integration the connection belongs to (`name`, and `uuid` as
+  shown on the integration's page). It narrows the list to one org, but an integration can have
+  several connections, so it may not be enough on its own.
+- The container's default `name` is `Salesforce Data Cloud (<dataspace, or else the domain>,
+  <first 8 characters of the connection's UUID>)`, which tells connections apart.
+
+Enable ETL job collection on **one** Salesforce Data Cloud connection per Salesforce org, and deploy
+one collector per org with that connection's container UUID. Each container holds its own copy of
+the org's jobs, and runs only reach the jobs of the container the collector names. If ETL job
+collection is enabled on more than one connection of the same org, only the jobs under the
+configured container get runs and run-failure alerts.
 
 ### AWS
 
@@ -760,7 +773,7 @@ with a `level` and a `msg`.
 | `AccessDeniedException` reading a secret | Wrong ARN, the secret is in another region, or it uses a customer managed KMS key that wasn't passed as `SecretsKmsKeyArn` |
 | `AccessDenied` from S3 | With an existing bucket: its policy or default KMS encryption blocks the function. Allow the function's role, or use a bucket created by the stack |
 | `401` or `403` from Monte Carlo | The ingestion key in the Monte Carlo secret is wrong, revoked or doesn't have the Ingestion scope. A 403 with `Resource not authorized for this integration key` means the key is limited to resources that don't include the ETL container's UUID: use a key that isn't limited to resources, or one that includes that UUID |
-| Runs are sent (`runs_pushed` above 0, no `push_failed`) but none appear in Monte Carlo | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` is not the UUID of the connection's ETL container, often because the UUID on the integration's page was used. Monte Carlo accepts the pushes and ignores the runs, so the collector reports no error. Get the right UUID ([Find the ETL container UUID](#find-the-etl-container-uuid)) and deploy again with it. Runs sent with the wrong UUID are not recovered. Also check that the jobs are listed in Monte Carlo: runs for jobs it doesn't list are ignored too |
+| Runs are sent (`runs_pushed` above 0, no `push_failed`) but none appear in Monte Carlo | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` is not the UUID of the connection's ETL container, often because the UUID on the integration's page was used. Monte Carlo accepts the pushes and ignores the runs, so the collector reports no error. Get the right UUID ([Find the ETL container UUID](#find-the-etl-container-uuid)) and deploy again with it. Runs sent with the wrong UUID are not recovered. Also check that the jobs are listed in Monte Carlo under that container: runs for jobs it doesn't list are ignored too, and with ETL job collection on several connections of one org, only the configured container's jobs get runs |
 | Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does) |
 | Errors alarm | The function failed in every 5-minute period for 15 minutes. The log line before the error says what failed. Nothing is lost while it fails: each run retries from the saved position |
 | Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
