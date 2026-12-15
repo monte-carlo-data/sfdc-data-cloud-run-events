@@ -1454,6 +1454,7 @@ def test_a_quiet_channel_read_recently_logs_an_expired_position_as_a_warning_not
     lines = _replay_lines(caplog)
     assert [r.levelno for r in lines] == [logging.WARNING]
     assert "no events were missed" in lines[0].getMessage() and "gap" not in lines[0].getMessage()
+    assert 0 <= lines[0].last_read_age_s < 60
     counters = _summary_line(caplog)["counters"]
     assert counters["replay"] == {"expired_after_quiet": 1}
     assert "replay_id_invalid" not in counters["errors"]
@@ -1541,6 +1542,7 @@ def test_a_collector_paused_longer_than_the_threshold_still_reports_the_gap(capl
     lines = _replay_lines(caplog)
     assert [r.levelno for r in lines] == [logging.ERROR] * 3
     assert all("(gap)" in r.getMessage() for r in lines)
+    assert all(r.last_read_age_s >= QUIET_EXPIRY_MAX_SECONDS for r in lines)
     counters = _summary_counters(caplog)
     assert counters["errors"]["replay_id_invalid"] == 3 and not counters["replay"]
     assert [p for t, _, p in w.org.subscribes if t == DS_TOPIC] == [2, 1]  # still resumes from EARLIEST
@@ -1776,3 +1778,92 @@ def test_channels_due_at_different_times_are_refreshed_together():
     w.invoke()
     times = [_read_at(w, channel) for channel in TOPICS]
     assert all(abs(time.time() - t) < 60 for t in times)
+
+
+# --- the read time is bounded by the events read ---------------------------------------------------
+
+
+def _publish_backlog(w: World, n: int, hours_ago: float) -> None:
+    created = int((time.time() - hours_ago * 3600) * 1000)
+    for i in range(n):
+        w.org.publish("data_stream", ds_event(i + 1), created_ms=created + i)
+
+
+@pytest.mark.parametrize("rejected_first", [True, False], ids=["after_a_rejection", "without_a_rejection"])
+def test_a_delivery_gap_inside_a_backlog_does_not_give_a_fresh_read_time(rejected_first, caplog):
+    """A pause in delivery looks like the end of the channel; the read time must come from the events read.
+
+    The retained backlog is 60 h old. The first batch arrives, then delivery pauses longer than the
+    quiet time, so the channel looks drained in the middle of the backlog. If the position then expires
+    (a stall), the next rejection must be reported as a possible gap.
+    """
+    w = World(jobs=JOBS)
+    if rejected_first:  # 100 h pause: the saved position expired
+        seed(w, read_at={t: _iso(time.time() - 100 * 3600) for t in TOPICS.values()})
+        w.org.rejected_replay_ids.add(rid_bytes(0))
+    else:  # 60 h outage: the saved position is still kept
+        seed(w, read_at={t: _iso(time.time() - 60 * 3600) for t in TOPICS.values()})
+    _publish_backlog(w, 150, hours_ago=60)
+    w.org.batch_gap[DS_TOPIC] = 1.0
+    w.invoke()
+    assert replay_of(w, "data_stream") == 100  # mid-backlog
+    assert time.time() - _read_at(w, "data_stream") > 59 * 3600  # never newer than the last event read
+    w.org.batch_gap.clear()
+    w.org.rejected_replay_ids.add(rid_bytes(100))  # the stall: the mid-backlog position expires
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    ds_lines = [r for r in _replay_lines(caplog) if r.topic == DS_TOPIC]
+    assert [r.levelno for r in ds_lines] == [logging.ERROR]
+
+
+def test_a_live_event_gives_its_own_time_as_the_read_time():
+    w = World(jobs=JOBS)
+    seed(w)
+    created = time.time() - 30
+    w.org.publish("data_stream", ds_event(1), created_ms=int(created * 1000))
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(created, abs=0.01)
+
+
+def test_a_keep_alive_after_the_events_gives_the_subscription_time():
+    """A keep-alive is sent at the head of the channel: nothing after it was published before the read."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1), created_ms=int((time.time() - 3600) * 1000))
+    w.org.keepalive.add(DS_TOPIC)
+    w.invoke()
+    assert abs(time.time() - _read_at(w, "data_stream")) < 60
+
+
+def test_an_undecodable_last_event_does_not_arm_the_read_time():
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.events[DS_TOPIC].append((1, b"\xff\xff\xff"))  # not valid Avro
+    w.org._next = 2
+    w.invoke()
+    assert replay_of(w, "data_stream") == 1
+    assert _read_at(w, "data_stream") is None
+
+
+def test_an_undecodable_last_event_falls_back_to_the_previous_event_time():
+    w = World(jobs=JOBS)
+    seed(w)
+    created = time.time() - 600
+    w.org.publish("data_stream", ds_event(1), created_ms=int(created * 1000))
+    w.org.events[DS_TOPIC].append((w.org._next, b"\xff\xff\xff"))
+    w.org._next += 1
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(created, abs=0.01)
+
+
+def test_a_rejection_a_day_and_a_half_after_the_last_read_is_still_a_quiet_channel(caplog):
+    """Pins the threshold above 40 h: a shorter one would report this quiet channel as a gap."""
+    w = World(jobs=JOBS)
+    seed(w, read_at={t: _iso(time.time() - 40 * 3600) for t in TOPICS.values()})
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    lines = _replay_lines(caplog)
+    assert [r.levelno for r in lines] == [logging.WARNING] * 3
+    assert all(40 * 3600 <= r.last_read_age_s < 40 * 3600 + 60 for r in lines)

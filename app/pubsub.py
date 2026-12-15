@@ -54,11 +54,13 @@ MAX_BUFFERED_EVENTS = 2000
 # nothing after it was ever published. Every event after the position was published after the channel
 # was last read to its end (that read would have delivered it), so if that read is younger than the
 # retention, every such event is still retained and reading from EARLIEST collects it: no gap.
-# 48 h, not 72 h, so a real gap is never reported as "no events missed": 24 h of margin under the
-# documented retention covers a retention shorter than documented and the ways a read can end "at the
-# end" without being there (an access token Salesforce stopped honouring delivers nothing until a REST
-# call finds it: the token check, the job list refresh every 15 minutes by default, which also runs with
-# the token check off, or a new function instance; a slow first delivery looks like a quiet channel). A
+# The read time is never newer than the last event read (see the handler's ``_record_read_at``), so a
+# pause in delivery inside a backlog cannot make old events look recent.
+# 48 h, not 72 h, so a real gap is not reported as "no events missed": 24 h of margin under the
+# documented retention, for a retention shorter than documented and for a read that receives nothing
+# although events wait (an access token Salesforce stopped honouring delivers nothing until a REST call
+# finds it: the token check, the job list refresh every 15 minutes by default, which also runs with the
+# token check off, or a new function instance), as long as that lasts less than the margin. A
 # collector that runs every minute reads within minutes, so the margin only matters after a pause
 # between 48 h and 72 h, which is then reported as a possible gap. A read that delivers nothing only
 # keeps a read time fresh while the collector runs; starting one, or moving one from before a pause,
@@ -127,6 +129,9 @@ class ChannelReader(threading.Thread):
         self.subscribed_at: float | None = None  # epoch seconds of the current subscription
         # Outcome, read by the handler after the thread ends.
         self.caught_up = False  # stopped by the handler because the channel was read to its end
+        # The last item put on the queue was an event that could not be decoded (passed on as None,
+        # like a keep-alive, but it carries no time and is not at the head of the channel).
+        self.undecodable_last = False
         self.replay_reset = False  # the saved replay id was rejected; it must not be reused
         self.resource_exhausted = False
         self.error: str | None = None
@@ -277,9 +282,11 @@ class ChannelReader(threading.Thread):
                             self.counters.inc("errors", "event_decode")
                             log.exception("could not decode an event; skipping it", extra={"topic": self.topic})
                             decoded = None
+                        self.undecodable_last = decoded is None
                         self.replay_id = ev.replay_id
                         self.out.put((self.channel_type, decoded, base64.b64encode(ev.replay_id).decode()))
                 elif resp.latest_replay_id:
+                    self.undecodable_last = False
                     self.replay_id = resp.latest_replay_id
                     self.out.put((self.channel_type, None, base64.b64encode(resp.latest_replay_id).decode()))
                 if resp.pending_num_requested == 0:
