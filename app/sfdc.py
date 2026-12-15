@@ -10,7 +10,7 @@ Salesforce can stop honouring a token early (its session ended elsewhere); Pub/S
 nothing without raising an error, and only a REST call shows it. The client remembers when events
 last arrived from Pub/Sub (see ``mark_alive``), when it last logged in and when Salesforce last
 accepted the token over REST, and ``check_token`` spends one REST call only when none of them is
-recent enough (see ``TokenProofs.check_due``).
+recent enough (see ``TokenProofs.decide``).
 """
 
 import json

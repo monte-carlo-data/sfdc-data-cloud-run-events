@@ -7,8 +7,8 @@ Each invocation:
    keeping the previous index, on ``REQUEST_LIMIT_EXCEEDED`` / HTTP 429 or when time is short);
 3. retries events held for unknown jobs once the index has been refreshed since they arrived;
 4. checks the Salesforce token with one REST call when no events arrived for
-   ``TOKEN_CHECK_AFTER_SILENCE_SECONDS`` and no check, login or refresh since then is younger than
-   ``TOKEN_CHECK_INTERVAL_SECONDS``, then reads each channel from its saved replay id until it is quiet or the
+   ``TOKEN_CHECK_AFTER_SILENCE_SECONDS`` and no check, login or refresh, whenever made, is younger
+   than ``TOKEN_CHECK_INTERVAL_SECONDS`` (see ``TokenProofs.decide``), then reads each channel from its saved replay id until it is quiet or the
    read budget is spent (not at all while paused after ``RESOURCE_EXHAUSTED``);
 5. builds runs, pushes them in batches of 100 and saves the checkpoint after each accepted batch;
 6. logs one ``invocation summary`` line with counters and returns a small summary.

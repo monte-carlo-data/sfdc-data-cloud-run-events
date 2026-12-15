@@ -70,8 +70,8 @@ class Config:
     job_refresh_seconds: int = 900
     resource_exhausted_backoff_seconds: int = 900
     # The Salesforce token is checked with one REST call once no events arrived for
-    # `token_check_after_silence_seconds`, then again every `token_check_interval_seconds` (a login or
-    # the job list refresh counts as a check) while none arrive. Interval 0 = never check.
+    # `token_check_after_silence_seconds`, and at most once per `token_check_interval_seconds` whatever
+    # the events do (a login or the job list refresh counts as a check). Interval 0 = never check.
     token_check_after_silence_seconds: float = 120
     token_check_interval_seconds: float = 300
     # Reading: stop after `read_budget_seconds`, or earlier once every channel is drained. A channel

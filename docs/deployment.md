@@ -658,6 +658,9 @@ call at every refresh:
   m = ⌊(`TokenCheckIntervalSeconds` + 30) / 60⌋ + 1 (6 with the default 300; see
   [The access token check](#the-access-token-check)), so at most
   R × ⌊(`JobRefreshSeconds` / 60 − 1) / m⌋ a day: 192 with the defaults, whatever the events do.
+  This holds while Salesforce answers: a check that gets no answer (a 5xx error, a timeout, a
+  network error) proves nothing, so the next run checks again, once a minute until one is
+  answered.
 - Retried calls: one for each call that Salesforce refused with an expired or revoked token and the
   collector made again after logging in.
 
@@ -696,7 +699,7 @@ page and runs a minute apart, not counting the calls a refused token costs:
 | Settings (silence / interval) | REST calls a day, events most minutes | REST calls a day, at most (any event pattern) | Delay before runs are read again after the token is refused |
 |---|---|---|---|
 | `120` / `300` (defaults) | about 290 | about 480 | 3 to 6 minutes after events stop: up to 6 when a check or list refresh ran just before |
-| `120` / `120` | about 290 | about 670 | about 3 minutes |
+| `120` / `120` | about 290 | about 700 | about 3 minutes |
 | `300` / `300` | about 290 | about 480 | about 6 minutes |
 | any / `0` (never check) | about 290 | about 290 | up to the list refresh interval (15 minutes) |
 
@@ -763,6 +766,8 @@ filter msg = "invocation summary" and ispresent(extra.summary.token_check)
 | stats count(*) as runs by bin(1h) as hour, extra.summary.token_check as decision, extra.summary.token_check_result as result
 | sort hour desc
 ```
+
+Runs that skipped the check have no `result`.
 
 ## Cost
 
@@ -859,7 +864,7 @@ with a `level` and a `msg`.
 | A log line about a gap in a channel | The saved position was older than Salesforce keeps events (about 72 hours; for example after a long pause or outage). The collector re-reads every event Salesforce still keeps; runs older than that are missing in Monte Carlo, and a finished run can show as in progress until its end event is read again |
 | `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. Runs read in the minutes before were delayed by a few minutes (see [The access token check](#the-access-token-check)). A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
 | `auth.token_rejected_pubsub` and `errors.pubsub_internal` in most runs, with `pubsub rejected a new access token` warnings | The Pub/Sub API refuses even a new token. Salesforce documents this error for sessions locked to the IP address they started from (Setup, Session Settings, *Lock sessions to the IP address from which they originated*): the function's outbound IP address can change between calls. Turn that setting off for the integration user's sessions, or ask Salesforce support. The collector keeps its position and logs in at most once every 5 minutes meanwhile |
-| `errors.token_check` in the invocation summary | The [access token check](#the-access-token-check) failed for a reason other than a rejected token (network, timeout, Salesforce error). The run reads with the token it has; repeated counts point to a network or Salesforce problem |
+| `errors.token_check` in the invocation summary | The [access token check](#the-access-token-check) failed for a reason other than a rejected token (network, timeout, Salesforce error). The run reads with the token it has; repeated counts point to a network or Salesforce problem. A check that fails is made again in the next run, so while it keeps failing there is one token check a minute |
 | Runs arrive in Monte Carlo several minutes late from time to time, with no error | Usually a token Salesforce stopped accepting, found by the next [access token check](#the-access-token-check) or list refresh (an `auth.token_rejected_rest` count and `token_check_result` `rejected` in the run that caught up; see "The token check in each run" under [The access token check](#the-access-token-check)). Lower `TokenCheckAfterSilenceSeconds` or `TokenCheckIntervalSeconds` to find it sooner, at the cost of more REST calls |
 | `errors.event_processing` in the invocation summary | An event couldn't be turned into a run (for example a malformed or unexpected payload). The collector skips that event and goes on with the rest, so that run may be missing or stay in progress in Monte Carlo. The ERROR line `could not build runs from an event; skipping it` names the channel, the event's replay id and the error type (not the event's content); send it to Monte Carlo support. The errors alarm doesn't fire for this, because the invocation still succeeds |
 | `"status": "read_error"` in the invocation summary, with a `subscription ended with an error` warning; counters such as `errors.pubsub_unavailable` | Reading a channel ended with an error: `read_errors` names the channel and the gRPC status Salesforce returned (for example `UNAVAILABLE`, when the Pub/Sub API is briefly unavailable). The channel keeps its saved position and the next run reads it again, so an occasional one is harmless. If it repeats in every run, check outbound access to `api.pubsub.salesforce.com` on port 7443, and, for `PERMISSION_DENIED`, the integration user's Read access to the platform events |
