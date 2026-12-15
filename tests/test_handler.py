@@ -1579,3 +1579,18 @@ def test_a_failed_save_keeps_the_saved_position_and_read_time(caplog):
     assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
     assert TOPICS["data_stream"] not in w.checkpoint()["replay_ids"]
     assert time.time() - _read_at(w, "data_stream") < 60
+
+
+def test_a_pass_cut_short_by_the_hard_deadline_records_no_read_time(monkeypatch):
+    """Events may be left unhandled in the queue: no channel's read time moves, even one read to its end."""
+    from tests import fakes
+
+    w = World(jobs=JOBS)
+    two_hours_ago = time.time() - 7200
+    seed(w, read_at={t: _iso(two_hours_ago) for t in TOPICS.values()})
+    w.org.first_delay[DS_TOPIC] = 20.0
+    monkeypatch.setattr(fakes.FakeCall, "cancel", lambda self: None)  # this stream ignores cancel
+    summary = w.invoke(remaining_seconds=18.0)
+    assert summary["read"] == "hard_deadline"
+    for channel in TOPICS:
+        assert _read_at(w, channel) == pytest.approx(two_hours_ago, abs=1)
