@@ -3,7 +3,7 @@
 variable "package_version" {
   description = "Release to deploy. With package_path unset, the module downloads this release's zip from GitHub."
   type        = string
-  default     = "0.2.0"
+  default     = "0.2.1"
 
   validation {
     condition     = can(regex("^\\d+\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$", var.package_version))
@@ -48,7 +48,7 @@ variable "package_path" {
 # Credentials
 
 variable "salesforce_secret_arn" {
-  description = "Full ARN of the Secrets Manager secret with the Salesforce JWT Bearer credentials."
+  description = "Full ARN of the Secrets Manager secret with the Salesforce credentials (JWT Bearer or client credentials)."
   type        = string
 
   validation {
@@ -58,7 +58,7 @@ variable "salesforce_secret_arn" {
 }
 
 variable "salesforce_login_url" {
-  description = "Salesforce login server the JWT is issued for. Use https://test.salesforce.com for a sandbox."
+  description = "Salesforce login server the JWT is issued for. Use https://test.salesforce.com for a sandbox. Not used with client credentials."
   type        = string
   default     = "https://login.salesforce.com"
 
@@ -92,7 +92,7 @@ variable "secrets_kms_key_arn" {
 # Monte Carlo
 
 variable "monte_carlo_etl_container_uuid" {
-  description = "UUID of the Salesforce Data Cloud integration in Monte Carlo."
+  description = "UUID of the Salesforce Data Cloud connection's ETL container in Monte Carlo: the uuid of the container with type SALESFORCE_DATA_CLOUD returned by the getEtlContainers API query (see \"Find the ETL container UUID\" in docs/deployment.md). Not the UUID shown on the integration's page: with that value Monte Carlo accepts the pushes but ignores every run."
   type        = string
 
   validation {

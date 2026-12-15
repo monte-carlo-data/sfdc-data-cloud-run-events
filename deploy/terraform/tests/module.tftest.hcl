@@ -174,7 +174,7 @@ run "release_download" {
     error_message = "without package_path the module must download"
   }
   assert {
-    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v0.2.0/sfdc-run-events-0.2.0-arm64.zip"
+    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v0.2.1/sfdc-run-events-0.2.1-arm64.zip"
     error_message = "default download URL must be the pinned release asset"
   }
 }
