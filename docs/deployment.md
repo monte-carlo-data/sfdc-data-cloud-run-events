@@ -832,8 +832,9 @@ Monte Carlo checks each push as a whole. When it rejects one, the collector does
   it is retried like any other failure. If the collector can't record the skip, it skips nothing
   and retries the push. If time runs out after a skip, the run reports `push_failed` and the rest
   of the runs are sent after the wait described below.
-- **Anything else is retried, nothing is skipped:** a 400 that doesn't name runs, or that has any
-  other message on a listed run (a missing, unknown, empty or null field, or a value of the wrong
+- **Anything else is retried, nothing is skipped:** a 400 that doesn't name runs, that also carries
+  an error about the request itself (such as one about the resource), or that has any other message
+  on a listed run (a missing, unknown, empty or null field, or a value of the wrong
   type: those come from the shape of what the collector sends, not from one run), a request too
   large for Monte Carlo (HTTP 413), other rejections (422), throttling (429), a rejected ingestion
   key (401 or 403), a Monte Carlo error (5xx) or no answer. The collector keeps the runs and its

@@ -220,3 +220,9 @@ def test_a_long_failure_reason_is_cut_in_the_attributes_too():
     event = {"LastRunStatus": "FAILURE", "StartExecutionTime": T0, "EventCreationDate": T0 + 1}
     runs = RunBuilder().process("data_stream", DS, {**event, "StatusReason": "x" * 5000})
     assert runs[0]["attributes"]["status_reason"] == "x" * 4096
+
+
+def test_a_failure_reason_that_is_not_text_is_kept_as_it_is_in_the_attributes():
+    event = {"LastRunStatus": "FAILURE", "StartExecutionTime": T0, "EventCreationDate": T0 + 1, "StatusReason": 5}
+    runs = RunBuilder().process("data_stream", DS, event)
+    assert runs[0]["attributes"]["status_reason"] == 5

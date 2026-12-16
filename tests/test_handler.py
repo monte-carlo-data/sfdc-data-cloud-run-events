@@ -508,6 +508,8 @@ def test_rejected_runs_reads_the_gateway_errors(details, expected):
         {"events": [{"-1": [{"status": ["unallowed value x"]}]}]},
         {"events": [{"1" * 5000: [{"status": ["unallowed value x"]}]}]},  # past Python's int-string limit
         {"events": [{"1000": [{"status": ["unallowed value x"]}]}]},
+        {"events": [{"4": [{"status": ["unallowed value x"]}]}]},  # the batch size: one past the last run
+        {"events": [{"1": [{"status": ["min length is \u0665"]}]}]},  # a non-ASCII digit
         {"events": [{"2": [{"status": ["unallowed value x"]}]}], "resource": [{"uuid": ["unallowed value y"]}]},
         {"events": [{"1": [{"status": ["max length is 5 and more"]}]}]},
         {"events": [{"1": [{"status": ["max length is abc"]}]}]},
@@ -570,6 +572,14 @@ def test_rejected_runs_reads_the_gateway_errors(details, expected):
 )
 def test_rejected_runs_refuses_anything_but_well_formed_value_errors(details):
     assert handler_module.rejected_runs(details, 4) is None
+
+
+def test_rejected_runs_cuts_what_it_logs():
+    field = "f" * 500
+    details = {"events": [{"1": [{field: ["unallowed value x"]}, *({f"x{i}": ["min value is 1"]} for i in range(12))]}]}
+    errors = handler_module.rejected_runs(details, 4)[1]
+    assert len(errors) == handler_module.MAX_FIELD_ERRORS
+    assert errors[0] == "f" * handler_module.FIELD_ERROR_CHARS + ": unallowed value x"
 
 
 def test_rejected_runs_accepts_every_value_error_message():

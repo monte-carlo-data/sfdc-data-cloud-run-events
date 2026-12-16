@@ -247,10 +247,11 @@ def test_a_400_repeating_a_key_has_no_details(monkeypatch, body):
     assert _push_error(monkeypatch, 400, body).details is None
 
 
-def test_an_error_body_that_breaks_off_is_still_a_push_error(monkeypatch):
+@pytest.mark.parametrize("error", [TimeoutError("read timed out"), http.client.IncompleteRead(b"")])
+def test_an_error_body_that_breaks_off_is_still_a_push_error(monkeypatch, error):
     class Broken(io.BytesIO):
         def read(self, *a):
-            raise TimeoutError("read timed out")
+            raise error
 
     def fake(req, context=None, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 400, "err", {}, Broken())
