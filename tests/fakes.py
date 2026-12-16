@@ -355,7 +355,12 @@ class FakePusher:
         self.fail_on: set[int] = set()  # 1-based call numbers that fail
         self.status = 500
         self.calls = 0
-        self.reject_if = None  # predicate: a batch containing a matching run gets HTTP 422
+        self.reject_if = None  # predicate: a batch containing a matching run gets ``reject_status``
+        self.reject_status = 422
+        self.reject_details = None  # ``details`` of that rejection
+        # Predicate: matching runs are named by index in a 400, as Monte Carlo's gateway names them.
+        self.invalid_if = None
+        self.rejected: list[list[dict]] = []  # batches answered 400 naming runs
 
     def push_batch(self, runs: list[dict], timeout: float) -> None:
         self.calls += 1
@@ -363,7 +368,17 @@ class FakePusher:
         if self.calls in self.fail_on:
             raise PushError("push rejected", self.status)
         if self.reject_if and any(self.reject_if(r) for r in runs):
-            raise PushError("push rejected: HTTP 422 invalid run", 422, '{"error": "invalid run"}')
+            raise PushError(
+                f"push rejected: HTTP {self.reject_status} invalid run",
+                self.reject_status,
+                '{"error": "invalid run"}',
+                self.reject_details,
+            )
+        bad = [i for i, r in enumerate(runs) if self.invalid_if and self.invalid_if(r)]
+        if bad:
+            self.rejected.append([dict(r) for r in runs])
+            details = {"events": [{str(i): [{"status": ["unallowed value fake"]}] for i in bad}]}
+            raise PushError("push rejected: HTTP 400", 400, '{"error": "Invalid request body"}', details)
         self.batches.append([dict(r) for r in runs])
 
     @property

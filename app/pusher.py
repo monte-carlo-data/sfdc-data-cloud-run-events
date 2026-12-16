@@ -24,13 +24,17 @@ _CTX = ssl.create_default_context(cafile=certifi.where())
 
 
 BODY_EXCERPT_CHARS = 200
+# A 400 lists every invalid run (by array index); its body is read up to this size to find them.
+ERROR_BODY_MAX_BYTES = 256 * 1024
 
 
 class PushError(Exception):
-    def __init__(self, message: str, status: int | None = None, body: str | None = None):
+    def __init__(self, message: str, status: int | None = None, body: str | None = None, details=None):
         super().__init__(message)
         self.status = status
         self.body = body  # a short excerpt of Monte Carlo's response, with the key redacted
+        # The ``details`` of a 400 response (``{"error": ..., "details": ...}``), as parsed JSON, or None.
+        self.details = details
 
 
 class Pusher:
@@ -62,8 +66,10 @@ class Pusher:
             with urllib.request.urlopen(req, context=_CTX, timeout=timeout) as resp:
                 resp.read()
         except urllib.error.HTTPError as e:
-            body = self._excerpt(e.read().decode(errors="replace"))
-            raise PushError(f"push rejected: HTTP {e.code} {body}", e.code, body or None) from e
+            raw = e.read(ERROR_BODY_MAX_BYTES).decode(errors="replace")
+            body = self._excerpt(raw)
+            details = _details(raw) if e.code == 400 else None
+            raise PushError(f"push rejected: HTTP {e.code} {body}", e.code, body or None, details) from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             raise PushError(f"push failed: {e}") from e
         log.info("pushed runs", extra={"count": len(runs)})
@@ -75,3 +81,12 @@ class Pusher:
             if value:
                 body = body.replace(value, "[redacted]")
         return " ".join(body.split())[:BODY_EXCERPT_CHARS]
+
+
+def _details(raw: str):
+    """The ``details`` field of a JSON error body, or None (not JSON, cut off, or no such field)."""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed.get("details") if isinstance(parsed, dict) else None

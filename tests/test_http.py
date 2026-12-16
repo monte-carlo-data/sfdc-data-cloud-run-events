@@ -208,6 +208,39 @@ def test_push_error_keeps_a_short_redacted_excerpt_of_the_response(monkeypatch):
     assert "fake-token" not in str(e.value)
 
 
+def _push_error(monkeypatch, status: int, body: bytes) -> PushError:
+    def fake(req, context=None, timeout=None):
+        raise _http_error(req.full_url, status, body)
+
+    monkeypatch.setattr(pusher_module.urllib.request, "urlopen", fake)
+    with pytest.raises(PushError) as e:
+        Pusher(False, "c", "https://ingest.example.invalid", MC_SECRET).push_batch([{}], timeout=5)
+    return e.value
+
+
+def test_a_400_keeps_the_full_details_even_past_the_excerpt(monkeypatch):
+    """The gateway names each invalid run by array index; a long list must not be cut at the excerpt."""
+    details = {"events": [{str(i): [{"status": ["unallowed value fake"]}] for i in range(0, 100, 3)}]}
+    body = json.dumps({"error": "Invalid request body", "details": details}).encode()
+    assert len(body) > 1000
+    e = _push_error(monkeypatch, 400, body)
+    assert e.details == details and len(e.body) == 200
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (400, b"not json"),
+        (400, b'["a list"]'),
+        (400, b'{"error": "Invalid request body", "details": '),  # cut off
+        (422, b'{"details": {"events": [{"0": ["x"]}]}}'),  # only a 400 names runs
+        (500, b'{"details": {"events": [{"0": ["x"]}]}}'),
+    ],
+)
+def test_details_are_kept_only_for_a_json_400(monkeypatch, status, body):
+    assert _push_error(monkeypatch, status, body).details is None
+
+
 @pytest.mark.parametrize(
     "error", [urllib.error.URLError("connection refused"), http.client.IncompleteRead(b""), TimeoutError()]
 )

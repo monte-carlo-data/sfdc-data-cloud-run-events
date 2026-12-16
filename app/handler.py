@@ -22,6 +22,7 @@ invocation reads the same events again and rebuilds the same runs with the same 
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -69,9 +70,23 @@ PUSH_TIMEOUT_SECONDS = 15.0
 # backlog from Salesforce every minute.
 PUSH_BACKOFF_SECONDS = 60.0
 PUSH_BACKOFF_MAX_SECONDS = 900.0
-# Statuses meaning "Monte Carlo considers the batch invalid". Retried like any other failure (nothing
-# is skipped), but logged at ERROR with what is needed to find the run: pushing stalls until it is fixed.
+# Statuses meaning "Monte Carlo considers the batch invalid", logged at ERROR with what is needed to
+# find the run. Only a 400 that names the invalid runs leads to a skip (``rejected_runs``); any other
+# rejection, including a 413 (the request is over Monte Carlo's size limit), is retried on the backoff.
 INVALID_PUSH_STATUSES = (400, 413, 422)
+# Pushes of one batch after Monte Carlo named invalid runs in it. The gateway names every invalid run
+# at once, so the second push is normally accepted; the cap bounds a gateway that answers otherwise.
+MAX_SKIP_ROUNDS = 3
+# Skipped runs are remembered by content so a re-read of the same events does not push them again.
+# Pub/Sub keeps events 72 hours: after that no re-read can rebuild the run.
+SKIPPED_RUN_MAX_AGE_SECONDS = 4 * 24 * 3600
+MAX_SKIPPED_RUNS = 1000
+# Field errors logged per skipped run, and the length kept of each.
+MAX_FIELD_ERRORS = 10
+FIELD_ERROR_CHARS = 200
+# Failed read positions remembered per stalled channel; past this the channel's failed runs are taken as
+# unknown, so only an accepted push, a reset replay id or a disabled event type clears its stall.
+MAX_STALL_POSITIONS = 20
 
 
 @dataclass
@@ -170,6 +185,51 @@ def _ts(value) -> float | None:
         return None
 
 
+def run_key(run: dict) -> str:
+    """The identity of a run's full content: a rebuilt run with any other value is a different run."""
+    canonical = json.dumps(run, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
+def rejected_runs(details, batch_size: int) -> dict[int, list[str]] | None:
+    """The runs a 400 names as invalid (batch index -> ``"field: message"``), or None.
+
+    Monte Carlo validates the whole request and answers 400 with ``details`` holding every error;
+    per-run errors are keyed by the run's index in ``events``: ``{"events": [{"3": [{"status":
+    ["unallowed value x"]}]}]}``. Anything else is a rejection of the request, never of single runs:
+    other keys (``resource``, ``event_type``), a message on ``events`` itself (``"max length is
+    100"``), an index outside the batch, or no details at all. So is a 400 that names every run of
+    the batch: nothing in it proves the request itself was acceptable (a field Monte Carlo no longer
+    accepts would name every run), so it is retried like any other failure.
+    """
+    if not isinstance(details, dict) or set(details) != {"events"}:
+        return None
+    entries = details["events"]
+    if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
+        return None
+    named: dict[int, list[str]] = {}
+    for entry in entries:
+        for key, errors in entry.items():
+            if not (isinstance(key, str) and key.isdecimal() and int(key) < batch_size):
+                return None
+            named.setdefault(int(key), []).extend(_field_errors(errors))
+    if not named or len(named) >= batch_size:
+        return None
+    return {i: errors[:MAX_FIELD_ERRORS] for i, errors in named.items()}
+
+
+def _field_errors(errors, path: str = "") -> list[str]:
+    """Flatten one run's errors (nested lists and dicts keyed by field) to ``"field: message"``."""
+    out: list[str] = []
+    for item in errors if isinstance(errors, list) else [errors]:
+        if isinstance(item, dict):
+            for field, sub in item.items():
+                out += _field_errors(sub, f"{path}.{field}" if path else str(field))
+        else:
+            out.append(f"{path or 'run'}: {str(item)[:FIELD_ERROR_CHARS]}")
+    return out
+
+
 def _copy(state: dict) -> dict:
     """Deep copy through JSON, so later in-place changes to the run state are compared, not shared."""
     return json.loads(json.dumps(state, default=str))
@@ -213,9 +273,20 @@ class _Invocation:
         self.push_retry_at = _ts(checkpoint.get("push_retry_at"))
         # Event time of the oldest run not yet accepted by Monte Carlo, kept while pushes fail.
         self.oldest_unpushed_at = _ts(checkpoint.get("oldest_unpushed_at"))
-        # Channels whose read position was past the committed one when a push failed, with that
-        # committed position: the failed runs come from these channels.
-        self.stalled_topics: dict[str, str | None] = dict(checkpoint.get("stalled_topics") or {})
+        # Channels whose read position was past the committed one when a push failed, with the read
+        # positions at those failures: the failed runs come from these channels, at or before them.
+        # None: not known (a checkpoint from an earlier version kept the committed position instead).
+        saved_stall = checkpoint.get("stalled_topics")
+        self.stalled_topics: dict[str, list[str] | None] = {
+            t: (list(v) if isinstance(v, list) else None)
+            for t, v in (saved_stall if isinstance(saved_stall, dict) else {}).items()
+        }
+        # Per stalled channel: its failed read positions this pass has read through.
+        self.passed: dict[str, set[str]] = {}
+        # A push was accepted in this invocation: the stall signals clear with the next save.
+        self.accepted = False
+        # Runs Monte Carlo named as invalid and that were skipped: run_key -> when.
+        self.skipped_runs: dict[str, str] = self._load_skipped(checkpoint.get("skipped_runs"))
         # Per channel read from EARLIEST: epoch ms before which events are history, not new runs (0 =
         # none: after a rejected replay id every retained event is newer than the lost position).
         enabled = set(self.cfg.topics.values())
@@ -280,11 +351,9 @@ class _Invocation:
 
         if not self.stopped:
             self._flush()
-        if not self.stopped and self._stall_resolved(self._state()["replay_ids"]):
-            # The failed runs are gone without a push (replay id expired, event type disabled, or the
-            # position moved past them, e.g. their job was deleted). An accepted push clears in _flush.
-            self._clear_stall()
-        if not self.stopped and self._state() != self.last_saved:
+        # Also clears the stall signals when the failed runs are gone without a push (read through
+        # without a run, replay id expired, event type disabled): see _state_to_save.
+        if not self.stopped and self._state_to_save() != self.last_saved:
             self._save()
         self._finish()
 
@@ -333,10 +402,26 @@ class _Invocation:
             "stalled_topics": dict(self.stalled_topics),
             "anchors": dict(self.anchors),
             "read_at": {t: _iso(ts) for t, ts in self.read_at.items()},
+            "skipped_runs": dict(self.skipped_runs),
         }
 
-    def _save(self) -> bool:
+    def _state_to_save(self) -> dict:
+        """The state with the stall signals as saving it leaves them.
+
+        A save covers every event read so far, so a failed read position read through in this pass is
+        then passed for good. The signals clear once a push was accepted, or once every stalled channel
+        is resolved (``_stall_left``).
+        """
         state = self._state()
+        left, resolved = self._stall_left()
+        if self.accepted or resolved:
+            state.update(push_failures=0, push_retry_at=None, oldest_unpushed_at=None, stalled_topics={})
+        else:
+            state["stalled_topics"] = left
+        return state
+
+    def _save(self) -> bool:
+        state = self._state_to_save()
         try:
             self.store.write(CHECKPOINT, {**state, "updated_at": _iso(time.time())})
         except Exception:
@@ -345,11 +430,25 @@ class _Invocation:
             self.stopped = True
             return False
         self.last_saved = self.committed = _copy(state)
+        # Only a saved state changes the stall signals: a failed save leaves them as S3 still has them.
+        self.push_failures = state["push_failures"]
+        self.push_retry_at = _ts(state["push_retry_at"])
+        self.oldest_unpushed_at = _ts(state["oldest_unpushed_at"])
+        self.stalled_topics = dict(state["stalled_topics"])
+        self.passed = {}
         return True
+
+    def _load_skipped(self, saved) -> dict[str, str]:
+        cutoff = time.time() - SKIPPED_RUN_MAX_AGE_SECONDS
+        return {
+            k: v
+            for k, v in (saved if isinstance(saved, dict) else {}).items()
+            if isinstance(k, str) and (ts := _ts(v)) is not None and ts >= cutoff
+        }
 
     def _save_push_backoff(self) -> None:
         """Record the failed push on top of the last committed state (positions not advanced)."""
-        self.push_failures += 1
+        self.push_failures = (0 if self.accepted else self.push_failures) + 1
         delay = min(PUSH_BACKOFF_SECONDS * 2 ** (self.push_failures - 1), PUSH_BACKOFF_MAX_SECONDS)
         self.push_retry_at = time.time() + delay
         self._write_backoff()
@@ -370,34 +469,40 @@ class _Invocation:
             self.counters.inc("errors", "checkpoint_save")
             log.exception("could not record the push backoff")
 
-    def _clear_stall(self) -> None:
-        self.push_failures, self.push_retry_at, self.oldest_unpushed_at = 0, None, None
-        self.stalled_topics = {}
+    def _stall_left(self) -> tuple[dict[str, list[str] | None], bool]:
+        """The stalled channels a save now leaves, and whether that resolves the stall.
 
-    def _stall_resolved(self, replay_ids: dict) -> bool:
-        """True when, for every stalled channel, the failed runs are taken as gone.
+        A channel is resolved once this pass read through every failed read position recorded for it
+        (the save then commits a position at or past each, so its failed runs were pushed or built no
+        run), its replay id was reset (it reads everything retained again), or its event type is no
+        longer enabled. A position that merely moved proves nothing: a partial re-read can stop before
+        the failed run. Replay ids are opaque, so "past" is only known by reading through the id.
 
-        That is: its committed position moved (``replay_ids`` is what is about to be saved; a reset
-        replay id is never saved again, so a reset counts as a move), there is no committed position,
-        or its event type is no longer enabled. What a pass did or did not read proves nothing on its
-        own: a slow stream or a short budget delivers nothing without the runs being gone.
+        Approximate for a reset channel: its failed runs may still come back from EARLIEST after the
+        signals cleared; they are then pushed like any other run.
 
-        Approximate: a channel with no position, or a reset one, reads again from EARLIEST, so its failed
-        runs can still come back after the signals cleared. Only the stall signals clear early; the runs
-        themselves are still re-read and pushed.
+        A stall with no channel behind it (an older checkpoint, or failed runs that came only from
+        released held events) is never resolved here: only an accepted push clears it.
         """
-        if not self.stalled_topics:
-            return False  # only an accepted push clears a stall with no channel position behind it
         enabled = set(self.cfg.topics.values())
-        return all(
-            topic not in enabled
-            or position is None  # no committed position: the failed runs are re-read from EARLIEST, if retained
-            or replay_ids.get(topic) != position
-            for topic, position in self.stalled_topics.items()
-        )
+        reset = {r.topic for r in self.readers if r.replay_reset}
+        left: dict[str, list[str] | None] = {}
+        for topic, positions in self.stalled_topics.items():
+            if topic not in enabled or topic in reset:
+                continue
+            if positions is None:
+                left[topic] = None
+                continue
+            rest = [p for p in positions if p not in self.passed.get(topic, ())]
+            if rest:
+                left[topic] = rest
+        return left, bool(self.stalled_topics) and not left
 
     def _oldest_unpushed(self) -> float | None:
-        times = [t for t in (_ts(r.get("event_time")) for r in self.pending) if t is not None]
+        pending = (
+            [r for r in self.pending if run_key(r) not in self.skipped_runs] if self.skipped_runs else self.pending
+        )
+        times = [t for t in (_ts(r.get("event_time")) for r in pending) if t is not None]
         if self.oldest_unpushed_at is not None:
             times.append(self.oldest_unpushed_at)
         return min(times) if times else None
@@ -513,6 +618,7 @@ class _Invocation:
 
     def _handle(self, channel_type: str, event: dict, from_held: bool = False, replay_id: str | None = None) -> None:
         runs: list[dict] = []
+        built = 0
         try:
             job_type, job_id, key = resolve(self.jobs, channel_type, event)
             if job_type != SKIP and job_id is not None:
@@ -523,6 +629,12 @@ class _Invocation:
                         extra={"job_type": job_type, "job_source_id": job_id, "status": raw_status(job_type, event)},
                     )
                 runs = self.builder.process(job_type, job_id, event)
+                built = len(runs)
+                if self.skipped_runs:
+                    # Skipped before: re-reading the same events rebuilds it with the same content.
+                    runs = [r for r in runs if run_key(r) not in self.skipped_runs]
+                    if len(runs) < built:
+                        self.counters.inc("runs", "skipped_again", built - len(runs))
         except Exception as e:  # noqa: BLE001 - any error in one event's data
             # One bad event must not fail every invocation that re-reads it: skip it (its position has
             # already moved; RunBuilder left the job's open run as it was). No payload in the log.
@@ -540,7 +652,7 @@ class _Invocation:
         if job_type == SKIP:
             self.counters.inc("events", "not_a_run")
         elif job_id is not None:
-            self.counters.inc("runs", "built", len(runs))
+            self.counters.inc("runs", "built", built)
             self.pending += runs
             if len(self.pending) >= BATCH_LIMIT:
                 self._flush()
@@ -563,6 +675,8 @@ class _Invocation:
         topic = self.cfg.topics[channel_type]
         # Position first: a batch pushed while handling this event covers it.
         self.replay_ids[topic] = replay_id
+        if replay_id in (self.stalled_topics.get(topic) or ()):
+            self.passed.setdefault(topic, set()).add(replay_id)
         self.last_was_keepalive[topic] = event is None
         created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate")) if event else None
         if created is not None:
@@ -772,36 +886,105 @@ class _Invocation:
             batch = self.pending[:BATCH_LIMIT]
             if not self._push(batch):
                 return
-            self.push_failures, self.push_retry_at, self.stalled_topics = 0, None, {}
-            del self.pending[:BATCH_LIMIT]
-            # The checkpoint may only cover events whose runs are all accepted. Batches are
-            # flushed as soon as they fill, so this is after every batch.
+            self.accepted = True
+            del self.pending[: len(batch)]
+            # The checkpoint may only cover events whose runs are all accepted (or skipped). Batches
+            # are flushed as soon as they fill, so this is after every batch.
             if not self.pending:
                 self.oldest_unpushed_at = None  # every run up to here is accepted
                 self._save()
 
     def _push(self, batch: list[dict]) -> bool:
-        """Push one batch; False (and ``stopped``) if it must be retried by a later invocation.
+        """Push one batch; True once every run in it is accepted or skipped as invalid.
 
-        Every failure, including a batch Monte Carlo rejects as invalid (400/413/422), is retried on the
-        push backoff: nothing is skipped and the checkpoint stays where it is.
+        False (and ``stopped``) if it must be retried by a later invocation. When Monte Carlo answers
+        400 naming some runs of the batch (``rejected_runs``), those runs are recorded as skipped in
+        the checkpoint, then logged, and the rest is pushed again. Any other failure is retried on the
+        push backoff, and so is a skip that cannot be recorded: the checkpoint stays where it is.
         """
-        remaining = self.hard_deadline - time.monotonic()
-        if remaining < MIN_PUSH_SECONDS:
-            self.counters.inc("errors", "deadline")
-            log.warning(
-                "out of time; unpushed runs are re-sent next invocation", extra={"pending_runs": len(self.pending)}
-            )
-            self.stopped = True
-            return False
-        self.counters.inc("rest_calls", "mc_push")
+        rejection: PushError | None = None
+        for round_ in range(MAX_SKIP_ROUNDS + 1):
+            remaining = self.hard_deadline - time.monotonic()
+            if remaining < MIN_PUSH_SECONDS:
+                self.counters.inc("errors", "deadline")
+                log.warning(
+                    "out of time; unpushed runs are re-sent next invocation", extra={"pending_runs": len(self.pending)}
+                )
+                self.stopped = True
+                if rejection is not None:
+                    # Cut short after a rejection: wait out the backoff like after any failed push.
+                    self._record_push_failure()
+                return False
+            self.counters.inc("rest_calls", "mc_push")
+            try:
+                self.pusher.push_batch(batch, timeout=min(PUSH_TIMEOUT_SECONDS, remaining))
+            except PushError as e:
+                named = rejected_runs(e.details, len(batch)) if e.status == 400 and round_ < MAX_SKIP_ROUNDS else None
+                if named is None or not self._skip(batch, named, e):
+                    self._push_failed(e, batch)
+                    return False
+                rejection = e
+                batch = [r for i, r in enumerate(batch) if i not in named]
+                continue
+            self.counters.inc("runs", "pushed", len(batch))
+            return True
+        raise AssertionError("unreachable: the last round never skips")
+
+    def _skip(self, batch: list[dict], named: dict[int, list[str]], e: PushError) -> bool:
+        """Record the named runs as skipped in the checkpoint, then count and log them.
+
+        Written on top of the last committed state (positions not advanced), so a crash or a later
+        failure re-reads the same events and drops the same runs by content. False if the write
+        failed: nothing is skipped and the batch is retried on the backoff.
+        """
+        now = _iso(time.time())
+        skipped = {**self.skipped_runs, **{run_key(batch[i]): now for i in named}}
+        if len(skipped) > MAX_SKIPPED_RUNS:  # the oldest go first; a re-read can only rebuild recent ones
+            skipped = dict(sorted(skipped.items(), key=lambda kv: kv[1])[-MAX_SKIPPED_RUNS:])
+        state = {**self.committed, "skipped_runs": skipped}
         try:
-            self.pusher.push_batch(batch, timeout=min(PUSH_TIMEOUT_SECONDS, remaining))
-        except PushError as e:
-            self._push_failed(e, batch)
+            self.store.write(CHECKPOINT, {**state, "updated_at": _iso(time.time())})
+        except Exception:
+            self.counters.inc("errors", "checkpoint_save")
+            log.exception("could not record the invalid runs to skip; the batch is retried after the backoff")
             return False
-        self.counters.inc("runs", "pushed", len(batch))
+        self.skipped_runs = skipped
+        self.last_saved = self.committed = _copy(state)
+        for i, errors in sorted(named.items()):
+            run = batch[i]
+            self.counters.inc("runs", "skipped_invalid")
+            log.error(
+                "Monte Carlo rejected a run as invalid; skipped it",
+                extra={
+                    "http_status": e.status,
+                    "job_source_id": run.get("job_source_id"),
+                    "run_source_id": run.get("run_source_id"),
+                    "run_status": run.get("status"),
+                    "event_time": run.get("event_time"),
+                    "rejected_fields": errors,
+                },
+            )
         return True
+
+    def _record_push_failure(self) -> None:
+        """Stop, keep the stall signals and write the push backoff for a batch not fully pushed."""
+        self.stopped = True
+        self.summary["status"] = "push_failed"
+        self.oldest_unpushed_at = self._oldest_unpushed()
+        committed = self.committed.get("replay_ids") or {}
+        stalled = {} if self.accepted else dict(self.stalled_topics)
+        for topic, rid in self.replay_ids.items():
+            if rid == committed.get(topic):
+                continue
+            # The failed runs are at or before this read position. Earlier failed positions not read
+            # through in this pass may still lie ahead, so they stay too.
+            earlier = stalled.get(topic, [])
+            if earlier is None:
+                continue  # not known: stays unknown until an accepted push
+            positions = [rid] + [p for p in earlier if p != rid and p not in self.passed.get(topic, ())]
+            stalled[topic] = positions if len(positions) <= MAX_STALL_POSITIONS else None
+        self.stalled_topics = stalled
+        self._save_push_backoff()
 
     def _push_failed(self, e: PushError, batch: list[dict]) -> None:
         if e.status == 429:
@@ -812,14 +995,7 @@ class _Invocation:
             self.counters.inc("errors", "push")
         if e.status in (401, 403):
             self.summary["push_auth_failed"] = True
-        self.stopped = True
-        self.summary["status"] = "push_failed"
-        self.oldest_unpushed_at = self._oldest_unpushed()
-        committed = self.committed.get("replay_ids") or {}
-        for topic, rid in self.replay_ids.items():
-            if rid != committed.get(topic):
-                self.stalled_topics.setdefault(topic, committed.get(topic))
-        self._save_push_backoff()
+        self._record_push_failure()
         if e.status in INVALID_PUSH_STATUSES:
             log.error(
                 "Monte Carlo rejected the batch as invalid; pushing is stalled until the run or the request is fixed",
