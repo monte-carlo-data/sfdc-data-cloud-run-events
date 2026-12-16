@@ -320,7 +320,7 @@ has the template (`sfdc-run-events.yaml`) and one zip per architecture. CloudFor
 deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy the zip there first.
 
 ```bash
-VERSION=0.3.0
+VERSION=0.3.1
 ARCH=arm64            # or x86_64
 BUCKET=<a bucket of yours in the target region>
 BASE=https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v$VERSION
@@ -378,11 +378,11 @@ provider "aws" {
 }
 
 module "sfdc_run_events" {
-  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.3.0"
+  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.3.1"
 
-  package_version = "0.3.0"
+  package_version = "0.3.1"
   architecture    = "arm64"
-  package_sha256  = "<contents of sfdc-run-events-0.3.0-arm64.zip.sha256, first field>"
+  package_sha256  = "<contents of sfdc-run-events-0.3.1-arm64.zip.sha256, first field>"
 
   salesforce_secret_arn          = "<salesforce secret ARN>"
   monte_carlo_secret_arn         = "<monte carlo secret ARN>"
@@ -405,7 +405,7 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
 `package_sha256`, the module checks the file against it.
 
 ```hcl
-  package_path   = "${path.root}/sfdc-run-events-0.3.0-arm64.zip"
+  package_path   = "${path.root}/sfdc-run-events-0.3.1-arm64.zip"
   package_sha256 = "<expected SHA-256>"
 ```
 
@@ -504,14 +504,14 @@ that version, so mixing releases can leave an alarm that never fires.
 
 **Rolling back** is the same procedure with the previous version. Before you upgrade, keep the
 previous version's template (or module `?ref=`) and leave its zip in your bucket under its key, so
-you can deploy them again. Every release so far saves `"version": 1` in `checkpoint.json`
-and can continue from the state another saved, with two differences after the release that skips
-invalid runs. Rolled back to 0.3.0 or earlier, the collector drops the list of skipped runs, so a
-skipped run that is read again is pushed again, rejected again, and holds pushing back as before;
-and a push stall recorded by the newer version can clear at the next run that reads, so the push-stalled alarm
-can clear before the stalled runs are pushed (they are still retried). The other way, a stall
-recorded by an earlier version clears only when a push is accepted, Salesforce no longer keeps the
-saved position, or that event type is no longer collected.
+you can deploy them again. Every release so far saves `"version": 1` in `checkpoint.json` and can
+continue from the state another saved, with two differences from 0.3.1 on, the first release that
+skips invalid runs. Rolled back from 0.3.1 to 0.3.0 or earlier, the collector drops the list of
+skipped runs, so a skipped run that is read again is pushed again, rejected again, and holds pushing
+back as before; and a push stall recorded by 0.3.1 or later can clear at the next run that reads, so
+the push-stalled alarm can clear before the stalled runs are pushed (they are still retried). The
+other way, a stall recorded by an earlier version clears only when a push is accepted, Salesforce no
+longer keeps the saved position, or that event type is no longer collected.
 
 ## Pause and resume
 
@@ -543,11 +543,11 @@ Every release zip has a `.sha256` file next to it, and a build provenance attest
 GitHub Actions.
 
 ```bash
-sha256sum -c sfdc-run-events-0.3.0-arm64.zip.sha256        # Linux
-shasum -a 256 -c sfdc-run-events-0.3.0-arm64.zip.sha256    # macOS
+sha256sum -c sfdc-run-events-0.3.1-arm64.zip.sha256        # Linux
+shasum -a 256 -c sfdc-run-events-0.3.1-arm64.zip.sha256    # macOS
 
 # Proves the zip was built by this repository's release workflow:
-gh attestation verify sfdc-run-events-0.3.0-arm64.zip \
+gh attestation verify sfdc-run-events-0.3.1-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
 ```
@@ -565,11 +565,11 @@ those hosts, download both files on a machine that can reach them and verify off
 
 ```bash
 # On a connected machine: writes sha256:<digest of the zip>.jsonl, and the trust root
-gh attestation download sfdc-run-events-0.3.0-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
+gh attestation download sfdc-run-events-0.3.1-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
 gh attestation trusted-root > trusted_root.jsonl
 
 # On the offline machine, with the zip and both files
-gh attestation verify sfdc-run-events-0.3.0-arm64.zip \
+gh attestation verify sfdc-run-events-0.3.1-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml \
   --bundle "sha256:<digest of the zip>.jsonl" --custom-trusted-root trusted_root.jsonl
@@ -580,7 +580,7 @@ SHA-256 in base64:
 
 ```bash
 aws lambda get-function-configuration --function-name mc-sfdc-run-events --query CodeSha256 --output text
-openssl dgst -sha256 -binary sfdc-run-events-0.3.0-arm64.zip | base64
+openssl dgst -sha256 -binary sfdc-run-events-0.3.1-arm64.zip | base64
 ```
 
 ## Build your own zip
@@ -591,9 +591,9 @@ what runs in your account. You need Python 3.12, `git` and access to PyPI.
 ```bash
 git clone https://github.com/monte-carlo-data/sfdc-data-cloud-run-events.git
 cd sfdc-data-cloud-run-events
-git checkout v0.3.0
+git checkout v0.3.1
 scripts/build.sh            # or: scripts/build.sh arm64
-ls dist/                    # sfdc-run-events-0.3.0-arm64.zip, ...-x86_64.zip and their .sha256 files
+ls dist/                    # sfdc-run-events-0.3.1-arm64.zip, ...-x86_64.zip and their .sha256 files
 ```
 
 Deploy it like a release zip: copy it to your bucket for CloudFormation, or set `package_path` for
