@@ -504,14 +504,14 @@ that version, so mixing releases can leave an alarm that never fires.
 
 **Rolling back** is the same procedure with the previous version. Before you upgrade, keep the
 previous version's template (or module `?ref=`) and leave its zip in your bucket under its key, so
-you can deploy them again. Every release so far saves `"version": 1` in `checkpoint.json`
-and can continue from the state another saved, with two differences after 0.3.1, which skips
-invalid runs. Rolled back from 0.3.1 to 0.3.0 or earlier, the collector drops the list of skipped runs, so a
-skipped run that is read again is pushed again, rejected again, and holds pushing back as before;
-and a push stall recorded by the newer version can clear at the next run that reads, so the push-stalled alarm
-can clear before the stalled runs are pushed (they are still retried). The other way, a stall
-recorded by an earlier version clears only when a push is accepted, Salesforce no longer keeps the
-saved position, or that event type is no longer collected.
+you can deploy them again. Every release so far saves `"version": 1` in `checkpoint.json` and can
+continue from the state another saved, with two differences from 0.3.1 on, the first release that
+skips invalid runs. Rolled back from 0.3.1 to 0.3.0 or earlier, the collector drops the list of
+skipped runs, so a skipped run that is read again is pushed again, rejected again, and holds pushing
+back as before; and a push stall recorded by 0.3.1 or later can clear at the next run that reads, so
+the push-stalled alarm can clear before the stalled runs are pushed (they are still retried). The
+other way, a stall recorded by an earlier version clears only when a push is accepted, Salesforce no
+longer keeps the saved position, or that event type is no longer collected.
 
 ## Pause and resume
 
