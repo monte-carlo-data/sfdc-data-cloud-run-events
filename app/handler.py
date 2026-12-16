@@ -49,6 +49,15 @@ HELD_MAX_AGE_MS = 24 * 3600 * 1000
 # A channel with no saved position is read from EARLIEST; events created before its anchor (the first
 # invocation that read it, minus this margin for clock skew) only move the position and build no runs.
 ANCHOR_MARGIN_MS = 60 * 1000
+# The time a channel was last read to its end (``read_at`` in the checkpoint) is saved again only once
+# it is this much older: otherwise every quiet invocation would write the checkpoint. A saved time that
+# is too old only makes an expired replay id look like a possible gap (see pubsub.QUIET_EXPIRY_MAX_SECONDS).
+READ_AT_REFRESH_SECONDS = 3600.0
+# A read that receives nothing proves nothing about its position, so it only refreshes a read time that
+# shows the collector kept running (younger than this: the hourly refresh always is). After a longer
+# pause the position may have expired silently; the time from before the pause is kept until a read
+# proves the position, so a later rejection is measured from the last read before the pause.
+CONTINUOUS_READ_SECONDS = 2 * READ_AT_REFRESH_SECONDS
 DEFAULT_TIMEOUT_SECONDS = 50.0  # when there is no Lambda context (local runs)
 SAFETY_SECONDS = 5.0  # finish this long before the Lambda timeout
 PUSH_RESERVE_SECONDS = 10.0  # stop reading this long before the hard deadline to push and save
@@ -213,6 +222,14 @@ class _Invocation:
         self.anchors: dict[str, int] = {
             t: int(a) for t, a in (checkpoint.get("anchors") or {}).items() if t in enabled and a is not None
         }
+        # Per channel: when it was last read to its end, as of the committed position (absent in
+        # checkpoints saved by earlier versions: an expired replay id is then reported as a gap).
+        saved_read_at = checkpoint.get("read_at")
+        self.read_at: dict[str, float] = {
+            t: ts
+            for t, v in (saved_read_at if isinstance(saved_read_at, dict) else {}).items()
+            if t in enabled and (ts := _ts(v)) is not None
+        }
         self.committed = _copy(self._state())  # the state the saved checkpoint stands for
         self.last_saved = _copy(self.committed) if checkpoint else None
         start_ms = int(time.time() * 1000)
@@ -315,6 +332,7 @@ class _Invocation:
             "oldest_unpushed_at": _iso(self.oldest_unpushed_at),
             "stalled_topics": dict(self.stalled_topics),
             "anchors": dict(self.anchors),
+            "read_at": {t: _iso(ts) for t, ts in self.read_at.items()},
         }
 
     def _save(self) -> bool:
@@ -545,6 +563,10 @@ class _Invocation:
         topic = self.cfg.topics[channel_type]
         # Position first: a batch pushed while handling this event covers it.
         self.replay_ids[topic] = replay_id
+        self.last_was_keepalive[topic] = event is None
+        created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate")) if event else None
+        if created is not None:
+            self.last_event_at[topic] = created / 1000
         if event is None:
             self.counters.inc("keepalives", channel_type)
             return
@@ -553,7 +575,6 @@ class _Invocation:
         self.sfdc.mark_alive()
         anchor = self.anchors.get(topic)
         if anchor is not None:
-            created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate"))
             if created is not None and created < anchor:
                 self.counters.inc("events", "before_anchor")
                 return
@@ -615,9 +636,15 @@ class _Invocation:
             self.summary["read"] = "skipped_no_time"
             return
         out: queue.Queue = queue.Queue()
+        # Per channel in this pass: whether the last item was a keep-alive, and the creation time (epoch
+        # seconds) of the last event read that had one. They bound the read time (``_record_read_at``).
+        self.last_was_keepalive: dict[str, bool] = {}
+        self.last_event_at: dict[str, float] = {}
         stub, close = self.pubsub_factory()
         self.readers = [
-            ChannelReader(stub, self.sfdc, ct, topic, self.replay_ids.get(topic), out, self.counters)
+            ChannelReader(
+                stub, self.sfdc, ct, topic, self.replay_ids.get(topic), out, self.counters, self.read_at.get(topic)
+            )
             for ct, topic in self.cfg.topics.items()
         ]
         try:
@@ -635,6 +662,8 @@ class _Invocation:
             if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
                 # Rejected and nothing read since: read everything retained next time, skipping none.
                 self.anchors[r.topic] = 0
+        if reason != "hard_deadline":  # once stopped, only the committed state is written again
+            self._record_read_at()
         if any(r.resource_exhausted for r in self.readers):
             self.paused_until = time.time() + self.cfg.resource_exhausted_backoff_seconds
             if self.stopped and self.push_retry_at:
@@ -647,6 +676,56 @@ class _Invocation:
         if errors and self.summary["status"] == "ok":
             self.summary["status"] = "read_error"
             self.summary["read_errors"] = errors
+
+    def _record_read_at(self) -> None:
+        """Record when each channel read to its end was subscribed.
+
+        Only for a pass that handled everything it read: then every event after the position about to be
+        saved was published after that subscription started. Saved with the positions only: a failed
+        push keeps the committed time with the committed positions. A reader the handler stopped as read
+        to its end ended without an error (a cancelled call ends quietly).
+
+        A read that stopped before its end (budget, error, RESOURCE_EXHAUSTED) after receiving something
+        in this pass, on any subscription, drops the time: the position may be inside a backlog of older
+        events, and a kept time could later be refreshed by a read that receives nothing while the
+        channel is still behind. One that received nothing keeps it unchanged (a busy channel can use up
+        the budget before a quiet one is found drained).
+        A read that receives nothing only refreshes a time younger than ``CONTINUOUS_READ_SECONDS``; any
+        other time changes only on a read that proves its position (``ChannelReader.position_proven``).
+        All channels that may be refreshed are refreshed together, once one is due: one write an hour.
+
+        The time is never newer than the last event read on the channel in this pass: events arrive in
+        publish order, so every event after the position was published after it, whatever made the
+        channel look drained. Only a keep-alive (sent at the head of the channel) as the last item, or
+        nothing received, gives the subscription time. An undecodable last event, or events without a
+        creation time, give the last known event time of the pass, or no time at all.
+        """
+        eligible: list = []
+        due = False
+        for r in self.readers:
+            if r.subscribed_at is None:
+                continue
+            if not r.caught_up:
+                # received_any covers only the last subscription; the handler saw every item of the pass.
+                if r.received_any or r.topic in self.last_was_keepalive:
+                    self.read_at.pop(r.topic, None)
+                continue
+            at: float | None = r.subscribed_at
+            if r.topic in self.last_was_keepalive and (r.undecodable_last or not self.last_was_keepalive[r.topic]):
+                event_at = self.last_event_at.get(r.topic)
+                at = min(at, event_at) if event_at is not None else None
+            if at is None:
+                continue  # no usable time: keep what is saved
+            saved = self.read_at.get(r.topic)
+            age = at - saved if saved is not None else None
+            running = age is not None and 0 <= age < CONTINUOUS_READ_SECONDS
+            if not running and not r.position_proven:
+                continue  # keep the time from before a pause (or none) until the position is proven
+            eligible.append((r.topic, at))
+            due = due or age is None or not 0 <= age < READ_AT_REFRESH_SECONDS
+        if due:
+            for topic, at in eligible:
+                self.read_at[topic] = at
 
     def _read_loop(self, out: queue.Queue, read_end: float) -> str:
         """Consume events until every reader has ended; return why reading stopped."""
@@ -681,7 +760,7 @@ class _Invocation:
                     and not r.cancelled
                     and r.drained(now, self.cfg.quiet_seconds, self.cfg.first_event_wait_seconds)
                 ):
-                    r.cancel()
+                    r.cancel_drained()
             if all(not r.is_alive() for r in self.readers) and out.empty():
                 return reason
 
