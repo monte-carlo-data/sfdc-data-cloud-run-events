@@ -66,7 +66,10 @@ class Pusher:
             with urllib.request.urlopen(req, context=_CTX, timeout=timeout) as resp:
                 resp.read()
         except urllib.error.HTTPError as e:
-            raw = e.read(ERROR_BODY_MAX_BYTES).decode(errors="replace")
+            try:
+                raw = e.read(ERROR_BODY_MAX_BYTES).decode(errors="replace")
+            except (http.client.HTTPException, OSError):  # the body broke off (TimeoutError is an OSError)
+                raw = ""
             body = self._excerpt(raw)
             details = _details(raw) if e.code == 400 else None
             raise PushError(f"push rejected: HTTP {e.code} {body}", e.code, body or None, details) from e
@@ -86,7 +89,15 @@ class Pusher:
 def _details(raw: str):
     """The ``details`` field of a JSON error body, or None (not JSON, cut off, or no such field)."""
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError):  # RecursionError: nested too deep to parse
         return None
     return parsed.get("details") if isinstance(parsed, dict) else None
+
+
+def _unique_keys(pairs: list) -> dict:
+    """A JSON object, refusing one that repeats a key: which of the values counts would be a guess."""
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key in a JSON object")
+    return dict(pairs)

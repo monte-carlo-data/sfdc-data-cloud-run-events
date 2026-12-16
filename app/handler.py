@@ -14,10 +14,13 @@ Each invocation:
 5. builds runs, pushes them in batches of 100 and saves the checkpoint after each accepted batch;
 6. logs one ``invocation summary`` line with counters and returns a small summary.
 
-Correctness rests on one rule: the checkpoint is only written when every run built from the events
-it covers has been accepted by Monte Carlo, and it holds the run state (open runs, held events) as of
-exactly those events. A failed push, a timeout or a crash leaves the previous checkpoint, so the next
-invocation reads the same events again and rebuilds the same runs with the same ``run_source_id``.
+Correctness rests on one rule: the checkpoint only advances past events when every run built from
+them has been accepted by Monte Carlo or skipped as invalid, and it holds the run state (open runs,
+held events) as of exactly those events. A failed push, a timeout or a crash leaves the previous
+position, so the next invocation reads the same events again and rebuilds the same runs with the same
+``run_source_id``. Other writes keep the committed position and only add to it: the push backoff, and
+runs Monte Carlo named as invalid (``skipped_runs``, saved before the rest of the batch is pushed again
+so a re-read does not send them again).
 """
 
 import base64
@@ -96,16 +99,17 @@ MAX_STALL_POSITIONS = 20
 # the whole response is then a rejection of the request.
 VALUE_ERRORS = (
     re.compile(r"unallowed value .*", re.DOTALL),
-    re.compile(r"max length is \d+"),
-    re.compile(r"min length is \d+"),
+    re.compile(r"max length is [0-9]+"),
+    re.compile(r"min length is [0-9]+"),
     re.compile(r"max value is .+", re.DOTALL),
     re.compile(r"min value is .+", re.DOTALL),
 )
-# Damage bound: once this many runs were skipped within the window, a further rejection is not skipped
-# but retried like any other failed push, so the push-stalled alarm fires. A run is skippable only for
-# a value Salesforce gave it, which should be rare (status values come from a fixed mapping and error
-# messages are cut to Monte Carlo's limit), so more than a few a day points at a defect on either side.
-# Skipping resumes by itself as earlier skips leave the window.
+# Damage bound: a rejection is skipped only if its runs keep the skips within the window at or under
+# this many; otherwise none of them is skipped and the push is retried like any other failure, so the
+# push-stalled alarm fires. A response naming more than the limit is never skipped and stalls pushing
+# until it is fixed. A run is skippable only for a value Salesforce gave it, which should be rare
+# (status values come from a fixed mapping and error messages are cut to Monte Carlo's limit), so more
+# than a few a day points at a defect on either side.
 SKIP_LIMIT = 20
 SKIP_LIMIT_WINDOW_SECONDS = 24 * 3600
 
@@ -233,7 +237,7 @@ def rejected_runs(details, batch_size: int) -> dict[int, list[str]] | None:
         if not isinstance(entry, dict) or not entry:
             return None
         for key, errors in entry.items():
-            if not (isinstance(key, str) and re.fullmatch(r"0|[1-9][0-9]*", key)):
+            if not (isinstance(key, str) and re.fullmatch(r"0|[1-9][0-9]{0,2}", key)):
                 return None
             index = int(key)
             if index >= batch_size or index in named:
@@ -245,7 +249,8 @@ def rejected_runs(details, batch_size: int) -> dict[int, list[str]] | None:
     if not all(any(p.fullmatch(msg) for p in VALUE_ERRORS) for flat in named.values() for _, msg in flat):
         return None
     return {
-        i: [f"{path}: {msg[:FIELD_ERROR_CHARS]}" for path, msg in flat[:MAX_FIELD_ERRORS]] for i, flat in named.items()
+        i: [f"{path[:FIELD_ERROR_CHARS]}: {msg[:FIELD_ERROR_CHARS]}" for path, msg in flat[:MAX_FIELD_ERRORS]]
+        for i, flat in named.items()
     }
 
 

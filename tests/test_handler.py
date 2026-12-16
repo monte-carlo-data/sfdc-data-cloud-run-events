@@ -506,6 +506,13 @@ def test_rejected_runs_reads_the_gateway_errors(details, expected):
         {"events": [{"1": [{"status": ["unallowed value x"]}]}, {"1": [{"status": ["unallowed value y"]}]}]},
         {"events": [{"\u0661": [{"status": ["unallowed value x"]}]}]},  # a non-ASCII digit
         {"events": [{"-1": [{"status": ["unallowed value x"]}]}]},
+        {"events": [{"1" * 5000: [{"status": ["unallowed value x"]}]}]},  # past Python's int-string limit
+        {"events": [{"1000": [{"status": ["unallowed value x"]}]}]},
+        {"events": [{"2": [{"status": ["unallowed value x"]}]}], "resource": [{"uuid": ["unallowed value y"]}]},
+        {"events": [{"1": [{"status": ["max length is 5 and more"]}]}]},
+        {"events": [{"1": [{"status": ["max length is abc"]}]}]},
+        {"events": [{"1": [{"status": ["max length is \u0665"]}]}]},  # a non-ASCII digit
+        {"events": [{"1": [{"status": ["min length is "]}]}]},
         {"events": [{"1": ["must be of dict type"]}]},
         {"events": [{"1": [{"status": ["unallowed value x"], "foo": ["unknown field"]}]}]},
         {"events": [{"1": [{"error": [{"message": ["required field"]}]}]}]},
@@ -605,6 +612,36 @@ def test_skipping_stops_past_the_limit_and_pushing_stalls(monkeypatch, caplog):
     _expire_push_backoff(w)
     summary = w.invoke()
     assert summary["status"] == "ok" and len(w.pusher.runs) == 2 and replay_of(w, "data_stream") == 4
+
+
+def test_a_rejection_naming_more_runs_than_the_limit_is_never_skipped(monkeypatch):
+    monkeypatch.setattr(handler_module, "SKIP_LIMIT", 2)
+    w = World(jobs=JOBS)
+    seed(w)  # no earlier skips
+    for i in range(4):
+        w.org.publish("data_stream", ds_event(i, "FAILURE" if i else "SUCCESS"))
+    w.pusher.invalid_if = _bad
+    for _ in range(2):
+        summary = w.invoke()
+        assert summary["status"] == "push_failed" and w.pusher.runs == []
+        assert w.checkpoint().get("skipped_runs") == {}
+        _expire_push_backoff(w)
+    assert w.checkpoint()["push_failures"] == 2
+
+
+def test_an_unknown_stalled_channel_stays_unknown_on_a_later_failure():
+    w = World(jobs=JOBS)
+    seed(
+        w,
+        push_failures=1,
+        push_retry_at=_iso(time.time() - 1),
+        oldest_unpushed_at=_iso(T0 / 1000),
+        stalled_topics={DS_TOPIC: None},
+    )
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1}, 503
+    w.invoke()
+    assert w.checkpoint()["stalled_topics"] == {DS_TOPIC: None}
 
 
 def test_a_save_ends_the_events_a_later_failure_is_blamed_on(monkeypatch):

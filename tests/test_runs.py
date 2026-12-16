@@ -214,3 +214,9 @@ def test_a_long_failure_reason_is_cut_to_what_monte_carlo_accepts():
     assert runs[0]["error"]["message"] == "x" * 4096
     runs = RunBuilder().process("data_stream", DS, {**event, "StatusReason": "y" * 4096})
     assert runs[0]["error"]["message"] == "y" * 4096
+
+
+def test_a_long_failure_reason_is_cut_in_the_attributes_too():
+    event = {"LastRunStatus": "FAILURE", "StartExecutionTime": T0, "EventCreationDate": T0 + 1}
+    runs = RunBuilder().process("data_stream", DS, {**event, "StatusReason": "x" * 5000})
+    assert runs[0]["attributes"]["status_reason"] == "x" * 4096

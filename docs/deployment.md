@@ -44,9 +44,8 @@ Every minute, AWS starts the collector as a Lambda function. Each run:
 If Monte Carlo refuses or fails a push (unreachable, an error, or a request it rejects as a
 whole), the collector keeps the runs and retries them on later runs with an increasing wait,
 without moving its position; the push-stalled alarm tells you when that lasts. The one exception is
-a run Monte Carlo itself names as invalid because of its own values (for example an error message
-longer than Monte Carlo accepts): the collector skips that run, logs an error
-naming it and the field Monte Carlo rejected, and sends the rest, so one bad run doesn't hold back
+a run Monte Carlo itself names as invalid because of its own values (for example a status value
+Monte Carlo doesn't accept): the collector skips that run, logs an error naming it and the field Monte Carlo rejected, and sends the rest, so one bad run doesn't hold back
 the runs after it. See [Runs Monte Carlo rejects](#runs-monte-carlo-rejects).
 
 Every 15 minutes (configurable) it also reloads the list of Data Streams, Data Graphs and Search
@@ -511,7 +510,8 @@ invalid runs. Rolled back to 0.3.0 or earlier, the collector drops the list of s
 skipped run that is read again is pushed again, rejected again, and holds pushing back as before;
 and a push stall recorded by the newer version can clear at the next run that reads, so the push-stalled alarm
 can clear before the stalled runs are pushed (they are still retried). The other way, a stall
-recorded by an earlier version clears only when a push is accepted.
+recorded by an earlier version clears only when a push is accepted, Salesforce no longer keeps the
+saved position, or that event type is no longer collected.
 
 ## Pause and resume
 
@@ -824,7 +824,8 @@ Monte Carlo checks each push as a whole. When it rejects one, the collector does
   first records those runs as skipped in `checkpoint.json` (under `skipped_runs`), then logs one
   `Monte Carlo rejected a run as invalid; skipped it` error for each, with its `job_source_id`,
   `run_source_id`, status, event time and the fields Monte Carlo rejected (`rejected_fields`), and
-  sends the other runs again at once. Those runs never appear in Monte Carlo. A skipped run is
+  sends the other runs again at once. Those runs never appear in Monte Carlo; a Data Graph or
+  Search Index run whose closing event is skipped stays in progress there. A skipped run is
   recognised by its full content for 4 days (at most 1,000 are remembered), so reading the same
   events again (after a failed push, for example) doesn't send it again; a later event about the
   same run that changes it is sent as usual. A push can go through at most three such rounds before
@@ -839,11 +840,12 @@ Monte Carlo checks each push as a whole. When it rejects one, the collector does
   position and tries again with an increasing wait (1 minute, doubling to 15 minutes). The
   push-stalled alarm fires if this lasts longer than its threshold.
 
-**Limit on skips.** Once 20 runs have been skipped within 24 hours, the collector stops skipping:
-a further run Monte Carlo names is retried like any other failure (logged as `Monte Carlo named
-invalid runs, but too many were skipped recently; retrying them instead`, counted in
-`errors.skip_limit`), so pushing stalls and the push-stalled alarm fires. Skipping resumes by
-itself as earlier skips leave the 24-hour window. Error messages longer than Monte Carlo accepts
+**Limit on skips.** A rejection is skipped only if its runs keep the total skipped within 24 hours
+at 20 or fewer. Otherwise none of its runs is skipped and the push is retried like any other
+failure (logged as `Monte Carlo named invalid runs, but too many were skipped recently; retrying
+them instead`, counted in `errors.skip_limit`), so pushing stalls and the push-stalled alarm fires.
+Once earlier skips leave the 24-hour window, a rejection that fits is skipped again; one that names
+more than 20 runs is never skipped and stalls pushing until it is fixed. Error messages longer than Monte Carlo accepts
 (4,096 characters) are cut before sending, so a long failure reason never gets a run skipped.
 
 | Counter under `extra.counters` | Meaning |
@@ -864,8 +866,11 @@ filter msg = "Monte Carlo rejected a run as invalid; skipped it"
 The push-stalled alarm clears once a push is accepted, or once the collector has read past every
 run that failed without them becoming runs again (for example because their job was deleted), when
 Salesforce no longer keeps the position it saved, or when that event type is no longer collected.
-A stall recorded by an earlier version, or caused only by events held for a job missing from the
-job lists, clears only when a push is accepted.
+A stall recorded by an earlier version clears only when a push is accepted, Salesforce no longer
+keeps the saved position, or that event type is no longer collected. A stall caused only by events
+held for a job missing from the job lists clears only when a push is accepted, and so does one where
+the batch that failed was later skipped entirely while the collector knew no position for its
+channel.
 
 ## Cost
 
@@ -959,7 +964,7 @@ with a `level` and a `msg`.
 | Runs are sent (`runs_pushed` above 0, no `push_failed`) but none appear in Monte Carlo | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` is not the UUID of the connection's ETL container, often because the UUID on the integration's page was used. Monte Carlo accepts the pushes and ignores the runs, so the collector reports no error. Get the right UUID ([Find the ETL container UUID](#find-the-etl-container-uuid)) and deploy again with it. Runs sent with the wrong UUID are not recovered. Also check that the jobs are listed in Monte Carlo under that container: runs for jobs it doesn't list are ignored too, and with ETL job collection on several connections of one org, only the configured container's jobs get runs |
 | Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does) |
 | Errors alarm | The function failed in every 5-minute period for 15 minutes. The log line before the error says what failed. Nothing is lost while it fails: each run retries from the saved position |
-| Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Runs Monte Carlo names one by one are skipped instead and don't stall pushing (see [Runs Monte Carlo rejects](#runs-monte-carlo-rejects)). Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
+| Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Runs Monte Carlo names one by one for their values are skipped instead and don't stall pushing, unless `Monte Carlo named invalid runs, but too many were skipped recently; retrying them instead` is logged: the limit on skips was reached, so send those lines to Monte Carlo support too (see [Runs Monte Carlo rejects](#runs-monte-carlo-rejects)). Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
 | `Monte Carlo rejected a run as invalid; skipped it` error; `runs.skipped_invalid` in the invocation summary | Monte Carlo refused that run's values, so the collector skipped it: it never appears in Monte Carlo. `rejected_fields` says which field Monte Carlo refused and why. Send the line to Monte Carlo support; runs after it are not affected |
 | Throttles alarm | Invocations couldn't start because the previous one was still running (each waits up to 60 s, then is dropped), or the emergency stop is on. Occasional throttles are harmless; the next run catches up |
 | `saved replay id expired after a quiet period` warning; `replay.expired_after_quiet` in the invocation summary | A channel had no event for longer than Salesforce keeps events (about 72 hours), which is common for Search Indexes and Data Graphs, so Salesforce no longer accepts its saved position. The collector had read that channel to its end within the last 48 hours, so every event after the position is still kept: no event was missed. The collector reads the channel from the oldest event Salesforce keeps and the next event is collected as usual. Nothing to do; it is logged once per quiet period and channel |

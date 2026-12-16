@@ -233,6 +233,34 @@ def test_a_400_nested_too_deep_to_parse_has_no_details(monkeypatch):
     assert e.status == 400 and e.details is None
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"details": {"events": [{"0": [{"event_time": ["must be of string type"]}], '
+        b'"0": [{"status": ["unallowed value x"]}]}]}}',
+        b'{"details": {"events": [{"0": [{"x": ["unknown field"]}]}]}, '
+        b'"details": {"events": [{"0": [{"status": ["unallowed value x"]}]}]}}',
+    ],
+)
+def test_a_400_repeating_a_key_has_no_details(monkeypatch, body):
+    """JSON keeps the last of a repeated key: which one counts would be a guess."""
+    assert _push_error(monkeypatch, 400, body).details is None
+
+
+def test_an_error_body_that_breaks_off_is_still_a_push_error(monkeypatch):
+    class Broken(io.BytesIO):
+        def read(self, *a):
+            raise TimeoutError("read timed out")
+
+    def fake(req, context=None, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 400, "err", {}, Broken())
+
+    monkeypatch.setattr(pusher_module.urllib.request, "urlopen", fake)
+    with pytest.raises(PushError) as e:
+        Pusher(False, "c", "https://ingest.example.invalid", MC_SECRET).push_batch([{}], timeout=5)
+    assert e.value.status == 400 and e.value.details is None
+
+
 def test_an_error_body_is_read_only_up_to_the_cap(monkeypatch):
     details = {"events": [{"0": [{"status": ["unallowed value " + "x" * pusher_module.ERROR_BODY_MAX_BYTES]}]}]}
     body = json.dumps({"error": "Invalid request body", "details": details}).encode()
