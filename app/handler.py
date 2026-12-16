@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import queue
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -84,13 +85,29 @@ MAX_SKIPPED_RUNS = 1000
 # Field errors logged per skipped run, and the length kept of each.
 MAX_FIELD_ERRORS = 10
 FIELD_ERROR_CHARS = 200
+# Run fields nest a few levels (``error.message``); deeper error lists are not Monte Carlo's format.
+MAX_ERROR_DEPTH = 8
 # Failed read positions remembered per stalled channel; past this the channel's failed runs are taken as
 # unknown, so only an accepted push, a reset replay id or a disabled event type clears its stall.
 MAX_STALL_POSITIONS = 20
-# Validation messages that point at the request's format rather than a run's values: when every run of a
-# batch is named, any of these makes it a rejection of the request (a field Monte Carlo stopped accepting
-# or started requiring names every run), so nothing is skipped.
-FORMAT_ERRORS = ("unknown field", "required field", "must be of dict type")
+# Monte Carlo's validation messages about a value of a run, the only ones that make a run skippable: a
+# run is skipped only if every message on it is one of these. Any other message (a type, a null, an
+# unknown or a missing field) is about the shape of what the collector sends, which every run shares:
+# the whole response is then a rejection of the request.
+VALUE_ERRORS = (
+    re.compile(r"unallowed value .*", re.DOTALL),
+    re.compile(r"max length is \d+"),
+    re.compile(r"min length is \d+"),
+    re.compile(r"max value is .+", re.DOTALL),
+    re.compile(r"min value is .+", re.DOTALL),
+)
+# Damage bound: once this many runs were skipped within the window, a further rejection is not skipped
+# but retried like any other failed push, so the push-stalled alarm fires. A run is skippable only for
+# a value Salesforce gave it, which should be rare (status values come from a fixed mapping and error
+# messages are cut to Monte Carlo's limit), so more than a few a day points at a defect on either side.
+# Skipping resumes by itself as earlier skips leave the window.
+SKIP_LIMIT = 20
+SKIP_LIMIT_WINDOW_SECONDS = 24 * 3600
 
 
 @dataclass
@@ -200,45 +217,58 @@ def rejected_runs(details, batch_size: int) -> dict[int, list[str]] | None:
 
     Monte Carlo validates the whole request and answers 400 with ``details`` holding every error;
     per-run errors are keyed by the run's index in ``events``: ``{"events": [{"3": [{"status":
-    ["unallowed value x"]}]}]}``. Anything else is a rejection of the request, never of single runs:
-    other keys (``resource``, ``event_type``), a message on ``events`` itself (``"max length is
-    100"``), an index outside the batch, or no details at all.
-
-    A 400 that names every run of the batch proves nothing about the request itself: it is taken as
-    invalid runs only when every error is about a run's own values (``unallowed value``, ``max length``,
-    ...). One of ``FORMAT_ERRORS`` (a field Monte Carlo stopped accepting or started requiring would
-    name every run) makes it a rejection of the request.
+    ["unallowed value x"]}]}]}``. The runs are returned only if every error is well formed and every
+    message on every named run is about a value (``VALUE_ERRORS``). Anything else is a rejection of the
+    request and returns None, so nothing is skipped: other keys (``resource``, ``event_type``), a
+    message on ``events`` itself (``"max length is 100"``), an index outside the batch, not in plain
+    form or given twice, a malformed error list, or any other message on any run.
     """
     if not isinstance(details, dict) or set(details) != {"events"}:
         return None
     entries = details["events"]
-    if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
+    if not isinstance(entries, list) or not entries:
         return None
     named: dict[int, list[tuple[str, str]]] = {}
     for entry in entries:
+        if not isinstance(entry, dict) or not entry:
+            return None
         for key, errors in entry.items():
-            if not (isinstance(key, str) and key.isdecimal() and int(key) < batch_size):
+            if not (isinstance(key, str) and re.fullmatch(r"0|[1-9][0-9]*", key)):
                 return None
-            named.setdefault(int(key), []).extend(_field_errors(errors))
-    if not named:
-        return None
-    if len(named) >= batch_size and any(msg in FORMAT_ERRORS for errors in named.values() for _, msg in errors):
+            index = int(key)
+            if index >= batch_size or index in named:
+                return None
+            flat = _field_errors(errors)
+            if flat is None:
+                return None
+            named[index] = flat
+    if not all(any(p.fullmatch(msg) for p in VALUE_ERRORS) for flat in named.values() for _, msg in flat):
         return None
     return {
-        i: [f"{path}: {msg[:FIELD_ERROR_CHARS]}" for path, msg in errors[:MAX_FIELD_ERRORS]]
-        for i, errors in named.items()
+        i: [f"{path}: {msg[:FIELD_ERROR_CHARS]}" for path, msg in flat[:MAX_FIELD_ERRORS]] for i, flat in named.items()
     }
 
 
-def _field_errors(errors, path: str = "") -> list[tuple[str, str]]:
-    """Flatten one run's errors (nested lists and dicts keyed by field) to ``(field path, message)``."""
+def _field_errors(errors, path: str = "", depth: int = 0) -> list[tuple[str, str]] | None:
+    """One run's errors as ``(field path, message)``, or None if they are not in the expected form.
+
+    The form is a non-empty list of messages (non-empty strings) or of non-empty dicts mapping a field
+    to the same form, nested to any depth.
+    """
+    if not isinstance(errors, list) or not errors or depth > MAX_ERROR_DEPTH:
+        return None
     out: list[tuple[str, str]] = []
-    for item in errors if isinstance(errors, list) else [errors]:
-        if isinstance(item, dict):
+    for item in errors:
+        if isinstance(item, str) and item:
+            out.append((path or "run", item))
+        elif isinstance(item, dict) and item:
             for field, sub in item.items():
-                out += _field_errors(sub, f"{path}.{field}" if path else str(field))
+                nested = _field_errors(sub, f"{path}.{field}" if path else str(field), depth + 1)
+                if nested is None:
+                    return None
+                out += nested
         else:
-            out.append((path or "run", str(item)))
+            return None
     return out
 
 
@@ -463,7 +493,7 @@ class _Invocation:
 
     def _save_push_backoff(self) -> None:
         """Record the failed push on top of the last committed state (positions not advanced)."""
-        self.push_failures = (0 if self.accepted else self.push_failures) + 1
+        self.push_failures += 1
         delay = min(PUSH_BACKOFF_SECONDS * 2 ** (self.push_failures - 1), PUSH_BACKOFF_MAX_SECONDS)
         self.push_retry_at = time.time() + delay
         self._write_backoff()
@@ -941,6 +971,8 @@ class _Invocation:
                 self.pusher.push_batch(batch, timeout=min(PUSH_TIMEOUT_SECONDS, remaining))
             except PushError as e:
                 named = rejected_runs(e.details, len(batch)) if e.status == 400 and round_ < MAX_SKIP_ROUNDS else None
+                if named is not None and self._over_skip_limit(len(named)):
+                    named = None
                 if named is None or not self._skip(batch, named, e):
                     self._push_failed(e, batch)
                     return False
@@ -954,6 +986,19 @@ class _Invocation:
             self.accepted = True
             return True
         raise AssertionError("unreachable: the last round never skips")
+
+    def _over_skip_limit(self, more: int) -> bool:
+        """True (logged, counted) if skipping ``more`` runs would pass ``SKIP_LIMIT`` within the window."""
+        cutoff = time.time() - SKIP_LIMIT_WINDOW_SECONDS
+        recent = sum(1 for v in self.skipped_runs.values() if (ts := _ts(v)) is not None and ts >= cutoff)
+        if recent + more <= SKIP_LIMIT:
+            return False
+        self.counters.inc("errors", "skip_limit")
+        log.error(
+            "Monte Carlo named invalid runs, but too many were skipped recently; retrying them instead",
+            extra={"runs_named": more, "skipped_in_window": recent, "skip_limit": SKIP_LIMIT},
+        )
+        return True
 
     def _skip(self, batch: list[dict], named: dict[int, list[str]], e: PushError) -> bool:
         """Record the named runs as skipped in the checkpoint, then count and log them.
@@ -996,7 +1041,9 @@ class _Invocation:
         self.stopped = True
         self.summary["status"] = "push_failed"
         self.oldest_unpushed_at = self._oldest_unpushed()
-        stalled = {} if self.accepted else dict(self.stalled_topics)
+        # An accepted push is always saved before another push (a batch empties the pending runs), so
+        # the stall here is the saved one: an accepted push already cleared it.
+        stalled = dict(self.stalled_topics)
         # Channels that delivered events since the last save; one moved only by keep-alives built no
         # run. Their last event is re-delivered by a re-read from the committed position.
         for topic, rid in self.unsaved_events.items():

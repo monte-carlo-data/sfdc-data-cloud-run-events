@@ -202,9 +202,12 @@ REQUEST_LEVEL_REJECTIONS = [
     (400, {"events": [{"2": [{"status": ["x"]}]}], "resource": [{"resource_type": ["unallowed value zzz"]}]}),
     (400, {"events": [{"9": [{"status": ["x"]}]}]}),  # index outside the batch
     (400, {"events": [{"two": [{"status": ["x"]}]}]}),
-    # Every run named for the request's format: a field Monte Carlo stopped accepting or started requiring.
-    (400, {"events": [{str(i): [{"foo": ["unknown field"]}] for i in range(4)}]}),
-    (400, {"events": [{str(i): [{"status": ["x"], "bar": ["required field"]}] for i in range(4)}]}),
+    # A message about the shape of what is sent, on every run or on one: never a value of that run.
+    (400, {"events": [{str(i): [{"event_time": ["null value not allowed"]}] for i in range(4)}]}),
+    (400, {"events": [{str(i): [{"event_time": ["must be of string type"]}] for i in range(4)}]}),
+    (400, {"events": [{"2": [{"foo": ["unknown field"]}]}]}),
+    (400, {"events": [{"1": [{"status": ["unallowed value x"]}], "2": [{"bar": ["required field"]}]}]}),
+    (400, {"events": [{"2": None}]}),  # malformed
 ]
 
 
@@ -449,7 +452,7 @@ def test_a_gateway_that_keeps_naming_new_runs_is_cut_off_after_a_few_rounds():
         if len(runs) > 2:  # names one different run per request
             w.pusher.calls += 1
             i = next(named) % len(runs)
-            raise handler_module.PushError("x", 400, None, {"events": [{str(i): [{"status": ["x"]}]}]})
+            raise handler_module.PushError("x", 400, None, {"events": [{str(i): [{"status": ["unallowed value x"]}]}]})
         return real_push(runs, timeout)
 
     w.pusher.push_batch = name_one_more
@@ -474,15 +477,206 @@ def test_skipped_runs_are_forgotten_after_the_retention_window():
     [
         ({"events": [{"1": [{"status": ["unallowed value RUNNING"]}]}]}, {1: ["status: unallowed value RUNNING"]}),
         (
-            {"events": [{"0": [{"error": [{"message": ["required field"]}], "run_source_id": ["null value"]}]}]},
-            {0: ["error.message: required field", "run_source_id: null value"]},
+            {"events": [{"0": [{"error": [{"message": ["max length is 4096"]}], "trigger": ["unallowed value X"]}]}]},
+            {0: ["error.message: max length is 4096", "trigger: unallowed value X"]},
         ),
-        ({"events": [{"2": ["must be of dict type"]}]}, {2: ["run: must be of dict type"]}),
-        ({"events": [{"1": [{"status": ["x" * 500]}]}]}, {1: ["status: " + "x" * 200]}),
+        (
+            {"events": [{"1": [{"status": ["unallowed value " + "x" * 500]}]}]},
+            {1: ["status: unallowed value " + "x" * 184]},
+        ),
     ],
 )
 def test_rejected_runs_reads_the_gateway_errors(details, expected):
     assert handler_module.rejected_runs(details, 4) == expected
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"events": [{"1": None}]},
+        {"events": [{"1": []}]},
+        {"events": [{"1": 5}]},
+        {"events": [{"1": [""]}]},
+        {"events": [{"1": [{}]}]},
+        {"events": [{"1": [{"status": []}]}]},
+        {"events": [{"1": [{"status": "unallowed value x"}]}]},  # not a list
+        {"events": [{"1": [{"status": [5]}]}]},
+        {"events": [{}, {"1": [{"status": ["unallowed value x"]}]}]},  # an empty entry
+        {"events": [{"01": [{"status": ["unallowed value x"]}]}]},
+        {"events": [{"1": [{"status": ["unallowed value x"]}]}, {"1": [{"status": ["unallowed value y"]}]}]},
+        {"events": [{"\u0661": [{"status": ["unallowed value x"]}]}]},  # a non-ASCII digit
+        {"events": [{"-1": [{"status": ["unallowed value x"]}]}]},
+        {"events": [{"1": ["must be of dict type"]}]},
+        {"events": [{"1": [{"status": ["unallowed value x"], "foo": ["unknown field"]}]}]},
+        {"events": [{"1": [{"error": [{"message": ["required field"]}]}]}]},
+        {"events": [{"1": [{"event_time": ["empty values not allowed"]}]}]},
+        {
+            "events": [
+                {
+                    "1": [
+                        {
+                            "a": [
+                                {
+                                    "b": [
+                                        {
+                                            "c": [
+                                                {
+                                                    "d": [
+                                                        {
+                                                            "e": [
+                                                                {
+                                                                    "f": [
+                                                                        {
+                                                                            "g": [
+                                                                                {
+                                                                                    "h": [
+                                                                                        {
+                                                                                            "i": [
+                                                                                                {
+                                                                                                    "j": [
+                                                                                                        "max length is 1"
+                                                                                                    ]
+                                                                                                }
+                                                                                            ]
+                                                                                        }
+                                                                                    ]
+                                                                                }
+                                                                            ]
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            ]
+                                                        }
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+    ],
+)
+def test_rejected_runs_refuses_anything_but_well_formed_value_errors(details):
+    assert handler_module.rejected_runs(details, 4) is None
+
+
+def test_rejected_runs_accepts_every_value_error_message():
+    details = {
+        "events": [
+            {
+                "0": [{"status": ["unallowed value RUNNING"]}],
+                "1": [{"error": [{"message": ["max length is 4096"]}]}],
+                "2": [{"job_source_id": ["min length is 1"]}],
+                "3": [{"attempt_number": ["min value is 1"]}, {"x": ["max value is 9"]}],
+            }
+        ]
+    }
+    assert set(handler_module.rejected_runs(details, 4)) == {0, 1, 2, 3}  # every run: still skipped
+
+
+def test_skipping_stops_past_the_limit_and_pushing_stalls(monkeypatch, caplog):
+    monkeypatch.setattr(handler_module, "SKIP_LIMIT", 2)
+    w = World(jobs=JOBS)
+    old = _iso(time.time() - handler_module.SKIP_LIMIT_WINDOW_SECONDS - 60)
+    recent = _iso(time.time() - 60)
+    seed(w, skipped_runs={"a" * 32: recent, "b" * 32: old, "c" * 32: old})  # one within the window
+    for i in range(4):
+        w.org.publish("data_stream", ds_event(i, "FAILURE" if i in (1, 3) else "SUCCESS"))
+    w.pusher.invalid_if = _bad
+    with caplog.at_level(logging.INFO):
+        summary = w.invoke()
+    assert summary["status"] == "push_failed" and summary["push_failures"] == 1
+    assert summary["oldest_unpushed_age_s"] >= 3000  # the push-stalled alarm's signal
+    assert w.pusher.calls == 1 and w.pusher.runs == [] and replay_of(w, "data_stream") == 0
+    assert len(w.checkpoint()["skipped_runs"]) == 3  # nothing added
+    counters = _summary_line(caplog)["counters"]
+    assert counters["errors"]["skip_limit"] == 1 and "skipped_invalid" not in counters["runs"]
+    assert [r for r in caplog.records if "too many were skipped recently" in r.getMessage()]
+
+    # Within the limit (the recent skip left the window): skipped.
+    cp = w.checkpoint()
+    cp["skipped_runs"] = {"a" * 32: old}
+    w.s3.put_json("checkpoint.json", cp)
+    _expire_push_backoff(w)
+    summary = w.invoke()
+    assert summary["status"] == "ok" and len(w.pusher.runs) == 2 and replay_of(w, "data_stream") == 4
+
+
+def test_a_save_ends_the_events_a_later_failure_is_blamed_on(monkeypatch):
+    """Stream runs accepted and saved, then an index run fails: only the index channel is stalled."""
+    monkeypatch.setattr(handler_module, "BATCH_LIMIT", 2)
+    w = World(jobs=JOBS)
+    seed(w)
+    si_topic = TOPICS["search_index"]
+    w.org.publish("data_stream", ds_event(1))
+    w.org.publish("data_stream", ds_event(2))
+    si_rid = w.org.publish(
+        "search_index",
+        {"ApiName": SI_NAME, "RuntimeStatus": "READY", "IndexRefreshedOn": T0, "EventCreationDate": T0 + 10},
+    )
+    w.org.first_delay[si_topic] = 0.5  # after the stream's batch was pushed and saved
+    w.cfg.first_event_wait_seconds = 2.0
+    w.pusher.fail_on, w.pusher.status = {2}, 503
+    assert w.invoke()["status"] == "push_failed"
+    assert replay_of(w, "data_stream") == 2
+    assert w.checkpoint()["stalled_topics"] == {si_topic: [b64(si_rid)]}
+
+
+def test_too_many_failed_positions_make_the_channel_unknown(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_STALL_POSITIONS", 1)
+    w = World(jobs=JOBS)
+    seed(
+        w,
+        push_failures=1,
+        push_retry_at=_iso(time.time() - 1),
+        oldest_unpushed_at=_iso(T0 / 1000),
+        stalled_topics={DS_TOPIC: [b64(99)]},  # not read through by the next pass
+    )
+    w.org.publish("data_stream", ds_event(1))
+    w.pusher.fail_on, w.pusher.status = {1}, 503
+    w.invoke()
+    assert w.checkpoint()["stalled_topics"] == {DS_TOPIC: None}
+
+
+def test_skipped_runs_keep_the_newest_past_the_cap(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_SKIPPED_RUNS", 2)
+    w = World(jobs=JOBS)
+    older, newer = _iso(time.time() - 7200), _iso(time.time() - 3600)
+    seed(w, skipped_runs={"a" * 32: older, "b" * 32: newer})
+    w.org.publish("data_stream", ds_event(0))
+    w.org.publish("data_stream", ds_event(1, "FAILURE"))
+    w.pusher.invalid_if = _bad
+    w.invoke()
+    kept = w.checkpoint()["skipped_runs"]
+    assert len(kept) == 2 and "b" * 32 in kept and "a" * 32 not in kept
+
+
+def test_a_skipped_run_is_not_the_oldest_unpushed():
+    w = World(jobs=JOBS)
+    seed(w)
+    for i in range(3):
+        w.org.publish("data_stream", ds_event(i, "FAILURE" if i == 0 else "SUCCESS"))
+    w.pusher.invalid_if = _bad
+    w.pusher.fail_on, w.pusher.status = {2}, 503  # the push after the skip fails
+    w.invoke()
+    assert w.checkpoint()["oldest_unpushed_at"] == _iso(T0 / 1000 + 1.5)  # the second run, not the first
+
+
+def test_a_keep_alive_at_the_failed_position_reads_through_it():
+    w = World(jobs=JOBS)
+    seed(w)
+    _fail_one_push(w)
+    w.org.events[DS_TOPIC] = []  # aged out; the channel's head is the failed event's position
+    w.org.keepalive.add(DS_TOPIC)
+    w.org.keepalive_id[DS_TOPIC] = 1
+    summary = w.invoke()
+    assert w.pusher.calls == 1 and replay_of(w, "data_stream") == 1
+    _assert_cleared(w, summary)
 
 
 def test_oldest_unpushed_age_is_reported_while_waiting_out_the_backoff():

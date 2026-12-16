@@ -87,6 +87,6 @@ def _details(raw: str):
     """The ``details`` field of a JSON error body, or None (not JSON, cut off, or no such field)."""
     try:
         parsed = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deep to parse
         return None
     return parsed.get("details") if isinstance(parsed, dict) else None

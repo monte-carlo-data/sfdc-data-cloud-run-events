@@ -44,6 +44,8 @@ _IN_PROGRESS = {
     "data_graph": {"NONE", "PENDING", "IN_PROGRESS", "REBUILD_PENDING", "REBUILDING"},
     "search_index": {"SUBMITTED", "PENDING", "IN_PROGRESS"},
 }
+# Monte Carlo rejects a run whose error message is longer than this (characters).
+MAX_ERROR_MESSAGE_CHARS = 4096
 # Failure statuses whose own name is the best message when the event has no error text.
 _PLAIN_FAILURES = {"FAILURE", "FAILED", "ERROR"}
 _STATUS_FIELD = {
@@ -126,7 +128,7 @@ def _run(
         "attributes": attrs,
     }
     if status == "failed":
-        run["error"] = {"message": error or "Run failed in Salesforce Data Cloud"}
+        run["error"] = {"message": str(error or "Run failed in Salesforce Data Cloud")[:MAX_ERROR_MESSAGE_CHARS]}
     return run
 
 

@@ -195,7 +195,9 @@ query {
 for container in Client()(QUERY).get_etl_containers:
     if container.type == "SALESFORCE_DATA_CLOUD":
         for connection in container.connections:
-            print(container.uuid, container.name, "| integration:", connection.warehouse.name, connection.warehouse.uuid)
+            print(
+                container.uuid, container.name, "| integration:", connection.warehouse.name, connection.warehouse.uuid
+            )
 ```
 
 Take the `uuid` of the container whose `type` is `SALESFORCE_DATA_CLOUD`. Monte Carlo creates one
@@ -503,8 +505,13 @@ that version, so mixing releases can leave an alarm that never fires.
 
 **Rolling back** is the same procedure with the previous version. Before you upgrade, keep the
 previous version's template (or module `?ref=`) and leave its zip in your bucket under its key, so
-you can deploy them again. 0.2.0, 0.2.1 and 0.3.0 save the same state format (`"version": 1` in
-`checkpoint.json`), so either can continue from the state the other saved.
+you can deploy them again. Every release so far saves `"version": 1` in `checkpoint.json`
+and can continue from the state another saved, with two differences after the release that skips
+invalid runs. Rolled back to 0.3.0 or earlier, the collector drops the list of skipped runs, so a
+skipped run that is read again is pushed again, rejected again, and holds pushing back as before;
+and a push stall recorded by the newer version can clear at the next run that reads, so the push-stalled alarm
+can clear before the stalled runs are pushed (they are still retried). The other way, a stall
+recorded by an earlier version clears only when a push is accepted.
 
 ## Pause and resume
 
@@ -811,27 +818,40 @@ the side of reporting a possible gap, and it clears by itself with the channel's
 
 Monte Carlo checks each push as a whole. When it rejects one, the collector does one of two things:
 
-- **It names runs as invalid** (HTTP 400 that lists the runs and what is wrong with their values): the collector
+- **It names runs as invalid only because of their values** (HTTP 400 that lists the runs, where
+  every message on every listed run is a value Monte Carlo does not accept: `unallowed value ...`,
+  `max length is ...`, `min length is ...`, `max value is ...` or `min value is ...`): the collector
   first records those runs as skipped in `checkpoint.json` (under `skipped_runs`), then logs one
   `Monte Carlo rejected a run as invalid; skipped it` error for each, with its `job_source_id`,
   `run_source_id`, status, event time and the fields Monte Carlo rejected (`rejected_fields`), and
   sends the other runs again at once. Those runs never appear in Monte Carlo. A skipped run is
-  recognised by its full content, so reading the same events again (after a failed push, for
-  example) doesn't send it again; a later event about the same run that changes it is sent as
-  usual. If the collector can't record the skip, it skips nothing and retries the push like any
-  other failure.
-- **Anything else is retried, nothing is skipped:** a 400 that doesn't name runs, or that names
-  every run sent with an error about the request's format (an unknown or a missing field, which
-  would name every run), a request too large for Monte Carlo (HTTP 413), a rejected ingestion key
-  (401 or 403), a Monte Carlo error (5xx) or no answer. The collector keeps the runs and its position and
-  tries again with an increasing wait (1 minute, doubling to 15 minutes). The push-stalled alarm
-  fires if this lasts longer than its threshold.
+  recognised by its full content for 4 days (at most 1,000 are remembered), so reading the same
+  events again (after a failed push, for example) doesn't send it again; a later event about the
+  same run that changes it is sent as usual. A push can go through at most three such rounds before
+  it is retried like any other failure. If the collector can't record the skip, it skips nothing
+  and retries the push. If time runs out after a skip, the run reports `push_failed` and the rest
+  of the runs are sent after the wait described below.
+- **Anything else is retried, nothing is skipped:** a 400 that doesn't name runs, or that has any
+  other message on a listed run (a missing, unknown, empty or null field, or a value of the wrong
+  type: those come from the shape of what the collector sends, not from one run), a request too
+  large for Monte Carlo (HTTP 413), other rejections (422), throttling (429), a rejected ingestion
+  key (401 or 403), a Monte Carlo error (5xx) or no answer. The collector keeps the runs and its
+  position and tries again with an increasing wait (1 minute, doubling to 15 minutes). The
+  push-stalled alarm fires if this lasts longer than its threshold.
+
+**Limit on skips.** Once 20 runs have been skipped within 24 hours, the collector stops skipping:
+a further run Monte Carlo names is retried like any other failure (logged as `Monte Carlo named
+invalid runs, but too many were skipped recently; retrying them instead`, counted in
+`errors.skip_limit`), so pushing stalls and the push-stalled alarm fires. Skipping resumes by
+itself as earlier skips leave the 24-hour window. Error messages longer than Monte Carlo accepts
+(4,096 characters) are cut before sending, so a long failure reason never gets a run skipped.
 
 | Counter under `extra.counters` | Meaning |
 |---|---|
 | `runs.skipped_invalid` | Runs skipped in this run because Monte Carlo named them as invalid (each also logged as an error) |
 | `runs.skipped_again` | Runs skipped earlier that were built again from re-read events and not sent |
-| `errors.push_invalid` | Pushes Monte Carlo rejected as invalid and not resolved by a skip (HTTP 400 not naming runs, 413 or 422, or a skip that could not be saved): retried |
+| `errors.push_invalid` | Pushes Monte Carlo rejected as invalid and not resolved by a skip (HTTP 400, 413 or 422): retried |
+| `errors.skip_limit` | Pushes not skipped because of the limit on skips: retried |
 
 Find skipped runs:
 
@@ -844,6 +864,8 @@ filter msg = "Monte Carlo rejected a run as invalid; skipped it"
 The push-stalled alarm clears once a push is accepted, or once the collector has read past every
 run that failed without them becoming runs again (for example because their job was deleted), when
 Salesforce no longer keeps the position it saved, or when that event type is no longer collected.
+A stall recorded by an earlier version, or caused only by events held for a job missing from the
+job lists, clears only when a push is accepted.
 
 ## Cost
 

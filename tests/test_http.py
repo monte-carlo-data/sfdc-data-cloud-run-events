@@ -227,6 +227,18 @@ def test_a_400_keeps_the_full_details_even_past_the_excerpt(monkeypatch):
     assert e.details == details and len(e.body) == 200
 
 
+def test_a_400_nested_too_deep_to_parse_has_no_details(monkeypatch):
+    """The parser's RecursionError must not escape: the push is then retried like any other."""
+    e = _push_error(monkeypatch, 400, b"[" * 100_000 + b"]" * 100_000)
+    assert e.status == 400 and e.details is None
+
+
+def test_an_error_body_is_read_only_up_to_the_cap(monkeypatch):
+    details = {"events": [{"0": [{"status": ["unallowed value " + "x" * pusher_module.ERROR_BODY_MAX_BYTES]}]}]}
+    body = json.dumps({"error": "Invalid request body", "details": details}).encode()
+    assert _push_error(monkeypatch, 400, body).details is None  # cut off at the cap: not parsed
+
+
 @pytest.mark.parametrize(
     "status, body",
     [

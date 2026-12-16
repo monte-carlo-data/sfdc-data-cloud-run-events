@@ -5,7 +5,7 @@ import time
 import pytest
 
 from app.jobs import SKIP, event_key, parse_tags, resolve
-from app.runs import OPEN_RUN_MAX_AGE_MS, RunBuilder, is_known_status
+from app.runs import MAX_ERROR_MESSAGE_CHARS, OPEN_RUN_MAX_AGE_MS, RunBuilder, is_known_status
 
 T0 = 1_790_000_000_000  # ms
 DS, DG, SI = "1dsFAKE00000000001", "0g7FAKE00000000001", "18lFAKE00000000001"
@@ -204,3 +204,13 @@ def test_a_failing_end_event_leaves_the_open_run_as_it_was():
     with pytest.raises(ValueError):
         b.process("search_index", SI, {"RuntimeStatus": "READY", "IndexRefreshedOn": "x", "EventCreationDate": T0 + 1})
     assert b.open_runs == before
+
+
+def test_a_long_failure_reason_is_cut_to_what_monte_carlo_accepts():
+    """Monte Carlo rejects a run whose error message is over 4096 characters."""
+    assert MAX_ERROR_MESSAGE_CHARS == 4096
+    event = {"LastRunStatus": "FAILURE", "StartExecutionTime": T0, "EventCreationDate": T0 + 1}
+    runs = RunBuilder().process("data_stream", DS, {**event, "StatusReason": "x" * 5000})
+    assert runs[0]["error"]["message"] == "x" * 4096
+    runs = RunBuilder().process("data_stream", DS, {**event, "StatusReason": "y" * 4096})
+    assert runs[0]["error"]["message"] == "y" * 4096
