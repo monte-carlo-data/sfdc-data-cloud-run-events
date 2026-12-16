@@ -371,6 +371,30 @@ def test_a_batch_of_only_invalid_runs_is_skipped_when_every_error_is_about_value
     assert len(w.checkpoint()["skipped_runs"]) == 1 and replay_of(w, "data_stream") == 1
 
 
+def test_skipping_every_run_of_a_batch_is_not_an_accepted_push():
+    """Only the skipped runs' channel is resolved; another stalled channel not read yet stays stalled."""
+    w = World(jobs=JOBS)
+    seed(w)
+    si_topic = TOPICS["search_index"]
+    w.org.publish("data_stream", ds_event(1, "FAILURE"))
+    si_rid = w.org.publish(
+        "search_index",
+        {"ApiName": SI_NAME, "RuntimeStatus": "READY", "IndexRefreshedOn": T0, "EventCreationDate": T0 + 10},
+    )
+    w.pusher.fail_on, w.pusher.status = {1}, 503
+    w.invoke()
+    _expire_push_backoff(w)
+    w.pusher.invalid_if = _bad
+    w.org.first_delay[si_topic] = 1.0  # not read this time
+    w.cfg.first_event_wait_seconds = 0.3
+    summary = w.invoke()
+    assert w.pusher.runs == [] and len(w.checkpoint()["skipped_runs"]) == 1 and replay_of(w, "data_stream") == 1
+    assert summary["push_failures"] == 1 and summary["oldest_unpushed_age_s"] >= 3000
+    cp = w.checkpoint()
+    assert cp["push_failures"] == 1 and cp["oldest_unpushed_at"] is not None
+    assert cp["stalled_topics"] == {si_topic: [b64(si_rid)]}
+
+
 def test_a_channel_moved_only_by_keep_alives_is_not_stalled():
     """It delivered no event, so no failed run came from it: it must not need reading through."""
     w = World(jobs=JOBS)

@@ -903,12 +903,11 @@ class _Invocation:
             batch = self.pending[:BATCH_LIMIT]
             if not self._push(batch):
                 return
-            self.accepted = True
             del self.pending[: len(batch)]
             # The checkpoint may only cover events whose runs are all accepted (or skipped). Batches
-            # are flushed as soon as they fill, so this is after every batch.
+            # are flushed as soon as they fill, so this is after every batch. The save clears the
+            # stall signals if a push was accepted (see _state_to_save).
             if not self.pending:
-                self.oldest_unpushed_at = None  # every run up to here is accepted
                 self._save()
 
     def _push(self, batch: list[dict]) -> bool:
@@ -948,9 +947,11 @@ class _Invocation:
                 rejection = e
                 batch = [r for i, r in enumerate(batch) if i not in named]
                 if not batch:
-                    return True  # every run was skipped
+                    # Every run was skipped: nothing was accepted, so other stalled channels stay stalled.
+                    return True
                 continue
             self.counters.inc("runs", "pushed", len(batch))
+            self.accepted = True
             return True
         raise AssertionError("unreachable: the last round never skips")
 
