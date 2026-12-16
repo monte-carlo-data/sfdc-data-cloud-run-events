@@ -233,6 +233,7 @@ class FakeOrg:
         self.endless: set[str] = set()  # topics with an endless backlog
         self.endless_event = None
         self.batch_gap: dict[str, float] = {}  # topic -> seconds between delivered batches
+        self.keepalive_id: dict[str, int] = {}  # topic -> replay id its keep-alives carry, if not the last event's
         self.keepalive: set[str] = set()  # topics that send a keep-alive after their events
         self.subscribes: list[tuple[str, bytes | None, int]] = []  # topic, replay id, preset
 
@@ -272,7 +273,7 @@ class FakeCall:
                 if gap and i + 100 < len(pending) and self._cancelled.wait(gap):
                     raise RpcError(grpc.StatusCode.CANCELLED)
             if self.topic in self.org.keepalive:
-                last = pending[-1][0] if pending else self.after
+                last = self.org.keepalive_id.get(self.topic, pending[-1][0] if pending else self.after)
                 yield SimpleNamespace(events=[], latest_replay_id=rid_bytes(last), pending_num_requested=1)
         if self.topic in self.org.endless:
             n = 10_000_000

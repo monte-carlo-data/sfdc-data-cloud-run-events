@@ -202,7 +202,9 @@ REQUEST_LEVEL_REJECTIONS = [
     (400, {"events": [{"2": [{"status": ["x"]}]}], "resource": [{"resource_type": ["unallowed value zzz"]}]}),
     (400, {"events": [{"9": [{"status": ["x"]}]}]}),  # index outside the batch
     (400, {"events": [{"two": [{"status": ["x"]}]}]}),
-    (400, {"events": [{str(i): [{"status": ["x"]}] for i in range(4)}]}),  # every run: may be the request
+    # Every run named for the request's format: a field Monte Carlo stopped accepting or started requiring.
+    (400, {"events": [{str(i): [{"foo": ["unknown field"]}] for i in range(4)}]}),
+    (400, {"events": [{str(i): [{"status": ["x"], "bar": ["required field"]}] for i in range(4)}]}),
 ]
 
 
@@ -357,19 +359,26 @@ def test_duplicate_runs_in_one_batch_are_all_skipped():
     assert len(w.checkpoint()["skipped_runs"]) == 1  # one content, named twice
 
 
-def test_a_lone_invalid_run_waits_for_a_valid_run_to_prove_the_request(caplog):
-    """A 400 naming every run of the batch may be about the request: retried until a valid run joins it."""
+def test_a_batch_of_only_invalid_runs_is_skipped_when_every_error_is_about_values():
+    """No valid run needs to join it: a lone invalid run, or 100 in a row, would otherwise stall forever."""
     w = World(jobs=JOBS)
     seed(w)
     w.org.publish("data_stream", ds_event(1, "FAILURE"))
     w.pusher.invalid_if = _bad
-    assert w.invoke()["status"] == "push_failed"
-    assert w.checkpoint().get("skipped_runs") in (None, {}) and w.checkpoint()["push_failures"] == 1
-    _expire_push_backoff(w)
-    w.org.publish("data_stream", ds_event(2))
-    assert w.invoke()["status"] == "ok"
-    assert [r["run_source_id"] for r in w.pusher.runs] == [f"{DS_ID}:{T0 + 2000}"]
-    assert w.checkpoint()["push_failures"] == 0 and replay_of(w, "data_stream") == 2
+    summary = w.invoke()
+    assert summary["status"] == "ok" and summary["push_failures"] == 0
+    assert w.pusher.calls == 1 and w.pusher.runs == []
+    assert len(w.checkpoint()["skipped_runs"]) == 1 and replay_of(w, "data_stream") == 1
+
+
+def test_a_channel_moved_only_by_keep_alives_is_not_stalled():
+    """It delivered no event, so no failed run came from it: it must not need reading through."""
+    w = World(jobs=JOBS)
+    seed(w)
+    si_topic = TOPICS["search_index"]
+    w.org.keepalive.add(si_topic)
+    w.org.keepalive_id[si_topic] = 50  # the channel's head is past its saved position
+    _fail_one_push(w)  # asserts only the stream is stalled
 
 
 def test_out_of_time_after_a_skip_writes_the_push_backoff(monkeypatch):

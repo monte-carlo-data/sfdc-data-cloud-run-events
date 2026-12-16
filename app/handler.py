@@ -87,6 +87,10 @@ FIELD_ERROR_CHARS = 200
 # Failed read positions remembered per stalled channel; past this the channel's failed runs are taken as
 # unknown, so only an accepted push, a reset replay id or a disabled event type clears its stall.
 MAX_STALL_POSITIONS = 20
+# Validation messages that point at the request's format rather than a run's values: when every run of a
+# batch is named, any of these makes it a rejection of the request (a field Monte Carlo stopped accepting
+# or started requiring names every run), so nothing is skipped.
+FORMAT_ERRORS = ("unknown field", "required field", "must be of dict type")
 
 
 @dataclass
@@ -198,35 +202,43 @@ def rejected_runs(details, batch_size: int) -> dict[int, list[str]] | None:
     per-run errors are keyed by the run's index in ``events``: ``{"events": [{"3": [{"status":
     ["unallowed value x"]}]}]}``. Anything else is a rejection of the request, never of single runs:
     other keys (``resource``, ``event_type``), a message on ``events`` itself (``"max length is
-    100"``), an index outside the batch, or no details at all. So is a 400 that names every run of
-    the batch: nothing in it proves the request itself was acceptable (a field Monte Carlo no longer
-    accepts would name every run), so it is retried like any other failure.
+    100"``), an index outside the batch, or no details at all.
+
+    A 400 that names every run of the batch proves nothing about the request itself: it is taken as
+    invalid runs only when every error is about a run's own values (``unallowed value``, ``max length``,
+    ...). One of ``FORMAT_ERRORS`` (a field Monte Carlo stopped accepting or started requiring would
+    name every run) makes it a rejection of the request.
     """
     if not isinstance(details, dict) or set(details) != {"events"}:
         return None
     entries = details["events"]
     if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
         return None
-    named: dict[int, list[str]] = {}
+    named: dict[int, list[tuple[str, str]]] = {}
     for entry in entries:
         for key, errors in entry.items():
             if not (isinstance(key, str) and key.isdecimal() and int(key) < batch_size):
                 return None
             named.setdefault(int(key), []).extend(_field_errors(errors))
-    if not named or len(named) >= batch_size:
+    if not named:
         return None
-    return {i: errors[:MAX_FIELD_ERRORS] for i, errors in named.items()}
+    if len(named) >= batch_size and any(msg in FORMAT_ERRORS for errors in named.values() for _, msg in errors):
+        return None
+    return {
+        i: [f"{path}: {msg[:FIELD_ERROR_CHARS]}" for path, msg in errors[:MAX_FIELD_ERRORS]]
+        for i, errors in named.items()
+    }
 
 
-def _field_errors(errors, path: str = "") -> list[str]:
-    """Flatten one run's errors (nested lists and dicts keyed by field) to ``"field: message"``."""
-    out: list[str] = []
+def _field_errors(errors, path: str = "") -> list[tuple[str, str]]:
+    """Flatten one run's errors (nested lists and dicts keyed by field) to ``(field path, message)``."""
+    out: list[tuple[str, str]] = []
     for item in errors if isinstance(errors, list) else [errors]:
         if isinstance(item, dict):
             for field, sub in item.items():
                 out += _field_errors(sub, f"{path}.{field}" if path else str(field))
         else:
-            out.append(f"{path or 'run'}: {str(item)[:FIELD_ERROR_CHARS]}")
+            out.append((path or "run", str(item)))
     return out
 
 
@@ -285,6 +297,8 @@ class _Invocation:
         self.passed: dict[str, set[str]] = {}
         # A push was accepted in this invocation: the stall signals clear with the next save.
         self.accepted = False
+        # Per channel: replay id of the last event read since the last save (keep-alives excluded).
+        self.unsaved_events: dict[str, str] = {}
         # Runs Monte Carlo named as invalid and that were skipped: run_key -> when.
         self.skipped_runs: dict[str, str] = self._load_skipped(checkpoint.get("skipped_runs"))
         # Per channel read from EARLIEST: epoch ms before which events are history, not new runs (0 =
@@ -436,6 +450,7 @@ class _Invocation:
         self.oldest_unpushed_at = _ts(state["oldest_unpushed_at"])
         self.stalled_topics = dict(state["stalled_topics"])
         self.passed = {}
+        self.unsaved_events = {}
         return True
 
     def _load_skipped(self, saved) -> dict[str, str]:
@@ -677,6 +692,8 @@ class _Invocation:
         self.replay_ids[topic] = replay_id
         if replay_id in (self.stalled_topics.get(topic) or ()):
             self.passed.setdefault(topic, set()).add(replay_id)
+        if event is not None:
+            self.unsaved_events[topic] = replay_id
         self.last_was_keepalive[topic] = event is None
         created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate")) if event else None
         if created is not None:
@@ -907,13 +924,18 @@ class _Invocation:
             remaining = self.hard_deadline - time.monotonic()
             if remaining < MIN_PUSH_SECONDS:
                 self.counters.inc("errors", "deadline")
-                log.warning(
-                    "out of time; unpushed runs are re-sent next invocation", extra={"pending_runs": len(self.pending)}
-                )
                 self.stopped = True
                 if rejection is not None:
                     # Cut short after a rejection: wait out the backoff like after any failed push.
+                    log.warning(
+                        "out of time after skipping invalid runs; the rest is pushed after the push backoff",
+                        extra={"pending_runs": len(self.pending)},
+                    )
                     self._record_push_failure()
+                    return False
+                log.warning(
+                    "out of time; unpushed runs are re-sent next invocation", extra={"pending_runs": len(self.pending)}
+                )
                 return False
             self.counters.inc("rest_calls", "mc_push")
             try:
@@ -925,6 +947,8 @@ class _Invocation:
                     return False
                 rejection = e
                 batch = [r for i, r in enumerate(batch) if i not in named]
+                if not batch:
+                    return True  # every run was skipped
                 continue
             self.counters.inc("runs", "pushed", len(batch))
             return True
@@ -971,13 +995,12 @@ class _Invocation:
         self.stopped = True
         self.summary["status"] = "push_failed"
         self.oldest_unpushed_at = self._oldest_unpushed()
-        committed = self.committed.get("replay_ids") or {}
         stalled = {} if self.accepted else dict(self.stalled_topics)
-        for topic, rid in self.replay_ids.items():
-            if rid == committed.get(topic):
-                continue
-            # The failed runs are at or before this read position. Earlier failed positions not read
-            # through in this pass may still lie ahead, so they stay too.
+        # Channels that delivered events since the last save; one moved only by keep-alives built no
+        # run. Their last event is re-delivered by a re-read from the committed position.
+        for topic, rid in self.unsaved_events.items():
+            # The failed runs are at or before this event. Earlier failed positions not read through in
+            # this pass may still lie ahead, so they stay too.
             earlier = stalled.get(topic, [])
             if earlier is None:
                 continue  # not known: stays unknown until an accepted push
