@@ -44,6 +44,9 @@ _IN_PROGRESS = {
     "data_graph": {"NONE", "PENDING", "IN_PROGRESS", "REBUILD_PENDING", "REBUILDING"},
     "search_index": {"SUBMITTED", "PENDING", "IN_PROGRESS"},
 }
+# Monte Carlo rejects a run whose error message is longer than this (characters); the failure reason
+# in the attributes is cut to the same length.
+MAX_ERROR_MESSAGE_CHARS = 4096
 # Failure statuses whose own name is the best message when the event has no error text.
 _PLAIN_FAILURES = {"FAILURE", "FAILED", "ERROR"}
 _STATUS_FIELD = {
@@ -98,11 +101,16 @@ def _error_of(job_type: str, e: dict) -> str | None:
     return error
 
 
+def _cut(value):
+    """A text value cut to ``MAX_ERROR_MESSAGE_CHARS``; anything else as it is."""
+    return value[:MAX_ERROR_MESSAGE_CHARS] if isinstance(value, str) else value
+
+
 def _attributes_of(job_type: str, e: dict) -> dict:
     attrs = {"object_type": job_type}
     if job_type == "data_stream":
         attrs.update(
-            status_reason=e.get("StatusReason"),
+            status_reason=_cut(e.get("StatusReason")),
             rows_added=e.get("RowsAdded"),
             rows_processed=e.get("TotalRowsProcessed"),
             total_records=e.get("TotalRecords"),
@@ -126,7 +134,7 @@ def _run(
         "attributes": attrs,
     }
     if status == "failed":
-        run["error"] = {"message": error or "Run failed in Salesforce Data Cloud"}
+        run["error"] = {"message": str(error or "Run failed in Salesforce Data Cloud")[:MAX_ERROR_MESSAGE_CHARS]}
     return run
 
 
