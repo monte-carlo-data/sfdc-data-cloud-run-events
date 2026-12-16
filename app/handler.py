@@ -685,9 +685,11 @@ class _Invocation:
         push keeps the committed time with the committed positions. A reader the handler stopped as read
         to its end ended without an error (a cancelled call ends quietly).
 
-        A read that stopped before its end after receiving something (budget, error, RESOURCE_EXHAUSTED)
-        drops the time: the position may be inside a backlog of older events. One that received nothing
-        keeps it unchanged (a busy channel can use up the budget before a quiet one is found drained).
+        A read that stopped before its end (budget, error, RESOURCE_EXHAUSTED) does not refresh the time.
+        From the saved position it keeps it: positions only move forward from there, so every event after
+        the new position is also after the one the time was recorded with. A read that started from
+        EARLIEST (no saved position, or the saved one was rejected) and received something drops it: its
+        position may be inside a backlog of events older than the time.
         A read that receives nothing only refreshes a time younger than ``CONTINUOUS_READ_SECONDS``; any
         other time changes only on a read that proves its position (``ChannelReader.position_proven``).
         All channels that may be refreshed are refreshed together, once one is due: one write an hour.
@@ -704,7 +706,8 @@ class _Invocation:
             if r.subscribed_at is None:
                 continue
             if not r.caught_up:
-                if r.received_any:
+                from_earliest = r.replay_reset or self.saved_replay_ids.get(r.topic) is None
+                if from_earliest and r.received_any:
                     self.read_at.pop(r.topic, None)
                 continue
             at: float | None = r.subscribed_at

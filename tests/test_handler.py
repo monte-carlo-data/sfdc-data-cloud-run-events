@@ -1488,7 +1488,11 @@ def test_a_silent_read_after_a_long_pause_does_not_arm_the_read_time(read_at, ca
 
 
 def test_only_a_read_that_receives_something_arms_the_read_time_from_earliest():
-    """A silent read from EARLIEST saves no position and may have missed a slow backlog: no time."""
+    """With no saved time, a silent read from EARLIEST sets none: it may have missed a slow backlog.
+
+    (A silent read can only refresh a time saved less than ``CONTINUOUS_READ_SECONDS`` before, which a
+    channel without a position can have; such a channel has no replay id that could be rejected.)
+    """
     w = World(jobs=JOBS)
     w.s3.put_json("checkpoint.json", {"version": 1, "org_id": ORG_ID, "replay_ids": {}})
     w.org.publish(
@@ -1626,15 +1630,16 @@ def test_a_rejection_after_a_short_pause_is_still_a_quiet_channel(caplog):
     assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
 
 
-def test_a_read_stopped_by_the_budget_drops_the_read_time():
-    """A read from EARLIEST that seemed at the end can be followed by a backlog: its time is not proof."""
+def test_a_read_from_the_saved_position_stopped_by_the_budget_keeps_the_read_time():
+    """The position only moves forward: every event after it is also after the one the time was recorded with."""
     w = World(jobs=JOBS, read_budget_seconds=0.5)
     ninety_minutes_ago = time.time() - 5400  # a read to the end would refresh it
     seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
     w.org.endless.add(DS_TOPIC)
     w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
     w.invoke()
-    assert _read_at(w, "data_stream") is None
+    assert replay_of(w, "data_stream") > 0  # the position moved
+    assert _read_at(w, "data_stream") == pytest.approx(ninety_minutes_ago, abs=1)  # kept, not refreshed
     # Not found drained before the budget (the busy channel kept the handler busy): kept, not refreshed.
     assert _read_at(w, "search_index") == pytest.approx(ninety_minutes_ago, abs=1)
 
@@ -1668,7 +1673,37 @@ def test_a_read_stopped_by_the_budget_does_not_advance_the_read_time():
     w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
     w.invoke()
     assert replay_of(w, "data_stream") > 0  # the position moved
-    assert _read_at(w, "data_stream") is None  # dropped, never advanced
+    assert _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)  # kept, never advanced
+
+
+def test_a_read_from_earliest_after_a_rejection_stopped_by_the_budget_drops_the_read_time(caplog):
+    """After a rejection the position restarts in the retained backlog, which can be older than the time."""
+    w = World(jobs=JOBS, read_budget_seconds=0.5)
+    ninety_minutes_ago = time.time() - 5400
+    seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.org.endless.add(DS_TOPIC)
+    w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
+    assert replay_of(w, "data_stream") > 0
+    assert _read_at(w, "data_stream") is None
+
+
+def test_a_read_without_a_saved_position_stopped_by_the_budget_drops_the_read_time():
+    """A channel with a time but no position reads from EARLIEST: the same as after a rejection."""
+    w = World(jobs=JOBS, read_budget_seconds=0.5)
+    ninety_minutes_ago = time.time() - 5400
+    seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
+    checkpoint = w.s3.json("checkpoint.json")
+    del checkpoint["replay_ids"][DS_TOPIC]
+    w.s3.put_json("checkpoint.json", checkpoint)
+    w.org.endless.add(DS_TOPIC)
+    w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
+    w.invoke()
+    assert DS_TOPIC in w.checkpoint()["replay_ids"]
+    assert _read_at(w, "data_stream") is None
 
 
 def test_a_failed_push_keeps_the_committed_read_time():
@@ -1723,7 +1758,6 @@ def test_a_pass_cut_short_by_the_hard_deadline_records_no_read_time(monkeypatch)
 def test_a_response_on_an_earlier_subscription_is_no_proof_for_the_next():
     """Each subscription proves its own position: a keep-alive before a re-login does not count after it."""
     import queue
-    from types import SimpleNamespace
 
     from app.counters import Counters
     from app.pubsub import ChannelReader
@@ -1938,3 +1972,57 @@ def test_only_a_response_with_an_event_or_a_keep_alive_proves_the_position(respo
     reader.join(timeout=2)
     assert reader.received_any and reader.error is None
     assert reader.position_proven is proven
+
+
+def test_an_undecodable_event_on_an_earlier_subscription_does_not_carry_over():
+    """Each subscription starts clean: an undecodable event before a re-login no longer counts after it."""
+    import queue
+
+    from app.counters import Counters
+    from app.pubsub import ChannelReader
+    from tests import fakes
+
+    class Sfdc:
+        def grpc_metadata(self):
+            return (("accesstoken", "fake-token"),)
+
+        def pubsub_refused(self, access_token):
+            return True
+
+    undecodable = SimpleNamespace(
+        events=[
+            SimpleNamespace(replay_id=rid_bytes(5), event=SimpleNamespace(schema_id="fake-schema", payload=b"\xff"))
+        ],
+        latest_replay_id=rid_bytes(5),
+        pending_num_requested=1,
+    )
+
+    class UndecodableThenRefused:
+        def cancel(self):
+            pass
+
+        def __iter__(self):
+            yield undecodable
+            raise RpcError(grpc.StatusCode.UNAUTHENTICATED, "bad token")
+
+    org = fakes.FakeOrg()
+
+    class Stub(fakes.FakeStub):
+        calls = 0
+
+        def Subscribe(self, requests, metadata):
+            next(iter(requests))
+            self.calls += 1
+            return UndecodableThenRefused() if self.calls == 1 else fakes.FakeCall(org, DS_TOPIC, None)
+
+    stub = Stub(org)
+    reader = ChannelReader(stub, Sfdc(), "data_stream", DS_TOPIC, None, queue.Queue(), Counters())
+    reader.replay_id = rid_bytes(4)
+    reader.start()
+    deadline = time.monotonic() + 5
+    while stub.calls < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    reader.cancel_drained()
+    reader.join(timeout=2)
+    assert stub.calls == 2 and reader.error is None
+    assert not reader.undecodable_last

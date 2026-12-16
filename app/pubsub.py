@@ -66,6 +66,13 @@ MAX_BUFFERED_EVENTS = 2000
 # keeps a read time fresh while the collector runs; starting one, or moving one from before a pause,
 # needs proof that the position was valid (see ``ChannelReader.position_proven`` and the handler's
 # ``_record_read_at``).
+# Salesforce documents the 72 h retention, and that a replay id outside it is rejected (INVALID_ARGUMENT,
+# "The Replay ID validation failed"):
+#   https://developer.salesforce.com/docs/platform/pub-sub-api/guide/event-message-durability.html
+#   https://developer.salesforce.com/docs/platform/pub-sub-api/guide/handling-errors.html
+# and that a keep-alive is an empty batch with the latest replay id, sent when no new events are
+# available:
+#   https://developer.salesforce.com/docs/platform/pub-sub-api/references/methods/subscribe-rpc.html
 QUIET_EXPIRY_MAX_SECONDS = 48 * 3600
 log = logging.getLogger(__name__)
 
@@ -154,9 +161,11 @@ class ChannelReader(threading.Thread):
 
         From a saved replay id, Pub/Sub only answers on a stream it serves from that position, so a
         response shows Salesforce still keeps it; silence does not, since an expired position may go
-        unanswered for a while. From EARLIEST, silence may be a retained backlog not delivered yet, and
-        such a read saves no position anyway. A response with neither carries nothing to read, so it
-        proves nothing.
+        unanswered for a while. That is observed behaviour, not documented. Documented: a keep-alive is
+        an empty batch with the latest replay id, sent when no new events are available, see
+        https://developer.salesforce.com/docs/platform/pub-sub-api/references/methods/subscribe-rpc.html
+        From EARLIEST, silence may be a retained backlog not delivered yet, and such a read saves no
+        position anyway. A response with neither carries nothing to read, so it proves nothing.
         """
         return self.delivered_any
 
@@ -266,7 +275,7 @@ class ChannelReader(threading.Thread):
         self.counters.inc("grpc_calls", "subscribe")
         self.connected_at = self.last_activity = time.monotonic()
         self.subscribed_at = time.time()
-        self.received_any = self.delivered_any = False
+        self.received_any = self.delivered_any = self.undecodable_last = False
         log.info("subscribed", extra={"topic": self.topic, "from": "replay_id" if self.replay_id else "EARLIEST"})
         try:
             for resp in self._call:
