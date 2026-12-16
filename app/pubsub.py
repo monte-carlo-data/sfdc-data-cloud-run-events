@@ -275,7 +275,9 @@ class ChannelReader(threading.Thread):
         self.counters.inc("grpc_calls", "subscribe")
         self.connected_at = self.last_activity = time.monotonic()
         self.subscribed_at = time.time()
-        self.received_any = self.delivered_any = self.undecodable_last = False
+        # undecodable_last is not reset: it describes the last item of the whole pass, so an undecodable
+        # event before a re-login still keeps the read time from moving past it.
+        self.received_any = self.delivered_any = False
         log.info("subscribed", extra={"topic": self.topic, "from": "replay_id" if self.replay_id else "EARLIEST"})
         try:
             for resp in self._call:

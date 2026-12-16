@@ -1974,60 +1974,6 @@ def test_only_a_response_with_an_event_or_a_keep_alive_proves_the_position(respo
     assert reader.position_proven is proven
 
 
-def test_an_undecodable_event_on_an_earlier_subscription_does_not_carry_over():
-    """Each subscription starts clean: an undecodable event before a re-login no longer counts after it."""
-    import queue
-
-    from app.counters import Counters
-    from app.pubsub import ChannelReader
-    from tests import fakes
-
-    class Sfdc:
-        def grpc_metadata(self):
-            return (("accesstoken", "fake-token"),)
-
-        def pubsub_refused(self, access_token):
-            return True
-
-    undecodable = SimpleNamespace(
-        events=[
-            SimpleNamespace(replay_id=rid_bytes(5), event=SimpleNamespace(schema_id="fake-schema", payload=b"\xff"))
-        ],
-        latest_replay_id=rid_bytes(5),
-        pending_num_requested=1,
-    )
-
-    class UndecodableThenRefused:
-        def cancel(self):
-            pass
-
-        def __iter__(self):
-            yield undecodable
-            raise RpcError(grpc.StatusCode.UNAUTHENTICATED, "bad token")
-
-    org = fakes.FakeOrg()
-
-    class Stub(fakes.FakeStub):
-        calls = 0
-
-        def Subscribe(self, requests, metadata):
-            next(iter(requests))
-            self.calls += 1
-            return UndecodableThenRefused() if self.calls == 1 else fakes.FakeCall(org, DS_TOPIC, None)
-
-    stub = Stub(org)
-    reader = ChannelReader(stub, Sfdc(), "data_stream", DS_TOPIC, None, queue.Queue(), Counters())
-    reader.replay_id = rid_bytes(4)
-    reader.start()
-    deadline = time.monotonic() + 5
-    while stub.calls < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    reader.cancel_drained()
-    reader.join(timeout=2)
-    assert stub.calls == 2 and reader.error is None
-    assert not reader.undecodable_last
-
-
 # --- a read stopped before the end of a backlog ---------------------------------------------------
 
 
@@ -2149,3 +2095,81 @@ def test_a_read_from_earliest_that_receives_nothing_before_the_budget_keeps_the_
     assert summary["read"] == "budget"
     assert DS_TOPIC not in w.checkpoint()["replay_ids"]
     assert _read_at(w, "data_stream") == pytest.approx(ninety_minutes_ago, abs=1)
+
+
+def _relogin_world(first_call, **cfg):
+    """A world whose data stream answers ``first_call`` on its first subscription, then nothing."""
+    from app.handler import Deps
+    from tests import fakes
+
+    w = World(jobs=JOBS, **cfg)
+    w.sfdc.token()
+    w.sfdc.clock.advance(3600)  # an old token: a refusal logs in again
+    org = w.org
+
+    class Stub(fakes.FakeStub):
+        ds_calls = 0
+
+        def Subscribe(self, requests, metadata):
+            first = next(iter(requests))
+            if first.topic_name == DS_TOPIC:
+                Stub.ds_calls += 1
+                if Stub.ds_calls == 1:
+                    return first_call
+            return fakes.FakeCall(org, first.topic_name, 10**9)  # silent
+
+    w.deps = lambda: Deps(w.cfg, w.sfdc, w.pusher, w.store, lambda: (Stub(org), lambda: None))
+    return w, Stub
+
+
+def test_an_undecodable_event_before_a_relogin_keeps_the_read_time_from_moving_past_it():
+    """The last item of the pass is the undecodable event, whatever the silent subscription after it."""
+
+    class UndecodableThenRefused:
+        def cancel(self):
+            pass
+
+        def __iter__(self):
+            yield SimpleNamespace(
+                events=[
+                    SimpleNamespace(
+                        replay_id=rid_bytes(5), event=SimpleNamespace(schema_id="fake-schema", payload=b"\xff")
+                    )
+                ],
+                latest_replay_id=rid_bytes(5),
+                pending_num_requested=1,
+            )
+            raise RpcError(grpc.StatusCode.UNAUTHENTICATED, "bad token")
+
+    w, stub = _relogin_world(UndecodableThenRefused())
+    ninety_minutes_ago = time.time() - 5400  # a read to the end would refresh it
+    seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
+    summary = w.invoke()
+    assert stub.ds_calls == 2 and summary["read"] == "drained"
+    assert replay_of(w, "data_stream") == 5
+    assert _read_at(w, "data_stream") == pytest.approx(ninety_minutes_ago, abs=1)
+    assert abs(time.time() - _read_at(w, "search_index")) < 60  # the refresh did run
+
+
+def test_an_empty_response_before_the_budget_ends_drops_the_read_time():
+    """Something was received, though nothing reached the handler: the stop still drops the time."""
+    from tests import fakes
+
+    class EmptyThenIdle:
+        def __init__(self):
+            self.cancelled = threading.Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def __iter__(self):
+            yield SimpleNamespace(events=[], latest_replay_id=b"", pending_num_requested=1)
+            self.cancelled.wait()
+            raise RpcError(fakes.grpc.StatusCode.CANCELLED)
+
+    w, stub = _relogin_world(EmptyThenIdle(), read_budget_seconds=0.5, quiet_seconds=5.0)
+    seed(w, read_at={t: _iso(time.time() - 5400) for t in TOPICS.values()})
+    summary = w.invoke()
+    assert stub.ds_calls == 1 and summary["read"] == "budget"
+    assert replay_of(w, "data_stream") == 0
+    assert _read_at(w, "data_stream") is None
