@@ -1630,8 +1630,8 @@ def test_a_rejection_after_a_short_pause_is_still_a_quiet_channel(caplog):
     assert [r.levelno for r in _replay_lines(caplog)] == [logging.WARNING] * 3
 
 
-def test_a_read_from_the_saved_position_stopped_by_the_budget_keeps_the_read_time():
-    """The position only moves forward: every event after it is also after the one the time was recorded with."""
+def test_a_read_stopped_by_the_budget_drops_the_read_time():
+    """The position may be inside a backlog; a kept time could later be refreshed while still behind."""
     w = World(jobs=JOBS, read_budget_seconds=0.5)
     ninety_minutes_ago = time.time() - 5400  # a read to the end would refresh it
     seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
@@ -1639,7 +1639,7 @@ def test_a_read_from_the_saved_position_stopped_by_the_budget_keeps_the_read_tim
     w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
     w.invoke()
     assert replay_of(w, "data_stream") > 0  # the position moved
-    assert _read_at(w, "data_stream") == pytest.approx(ninety_minutes_ago, abs=1)  # kept, not refreshed
+    assert _read_at(w, "data_stream") is None
     # Not found drained before the budget (the busy channel kept the handler busy): kept, not refreshed.
     assert _read_at(w, "search_index") == pytest.approx(ninety_minutes_ago, abs=1)
 
@@ -1673,7 +1673,7 @@ def test_a_read_stopped_by_the_budget_does_not_advance_the_read_time():
     w.org.endless_event = ds_event(1, uuid="fake-unknown-stream")
     w.invoke()
     assert replay_of(w, "data_stream") > 0  # the position moved
-    assert _read_at(w, "data_stream") == pytest.approx(two_hours_ago, abs=1)  # kept, never advanced
+    assert _read_at(w, "data_stream") is None  # dropped, never advanced
 
 
 def test_a_read_from_earliest_after_a_rejection_stopped_by_the_budget_drops_the_read_time(caplog):
@@ -2026,3 +2026,126 @@ def test_an_undecodable_event_on_an_earlier_subscription_does_not_carry_over():
     reader.join(timeout=2)
     assert stub.calls == 2 and reader.error is None
     assert not reader.undecodable_last
+
+
+# --- a read stopped before the end of a backlog ---------------------------------------------------
+
+
+def _unknown_job_event(age_s: float) -> dict:
+    ms = int((time.time() - age_s) * 1000)
+    return {
+        "DatastreamId": "fake-unknown-stream",
+        "LastRunStatus": "SUCCESS",
+        "StartExecutionTime": ms,
+        "EventCreationDate": ms,
+        "StatusReason": None,
+    }
+
+
+def test_a_read_stopped_inside_a_backlog_leaves_no_time_a_silent_read_could_refresh():
+    """A kept time could be refreshed by a later silent read while unread, older events wait."""
+    w = World(jobs=JOBS, read_budget_seconds=0.5, quiet_seconds=5.0)
+    seed(w, read_at={t: _iso(time.time() - 100 * 60) for t in TOPICS.values()})
+    created = time.time() - 95 * 60  # every event is newer than the saved time
+    for _ in range(300):
+        w.org.publish("data_stream", _unknown_job_event(95 * 60), created_ms=int(created * 1000))
+    w.org.batch_gap[DS_TOPIC] = 3.0  # delivery pauses after the first batch: the budget ends the read
+    w.invoke()
+    assert replay_of(w, "data_stream") == 100
+    assert _read_at(w, "data_stream") is None
+    # The next pass gets its first response later than the first event wait: drained, nothing received.
+    w.cfg.quiet_seconds = 0.2
+    w.org.first_delay[DS_TOPIC] = 5.0
+    w.invoke()
+    assert replay_of(w, "data_stream") == 100  # 200 unread events after the position
+    refreshed = _read_at(w, "data_stream")
+    assert refreshed is None or refreshed <= created
+
+
+def test_a_read_stopped_by_the_budget_records_no_time_newer_than_the_events_read():
+    w = World(jobs=JOBS, read_budget_seconds=0.5)
+    seed(w, read_at={t: _iso(time.time() - 5400) for t in TOPICS.values()})
+    w.org.endless.add(DS_TOPIC)
+    w.org.endless_event = _unknown_job_event(10 * 3600)
+    w.invoke()
+    t = _read_at(w, "data_stream")
+    assert t is None or t <= time.time() - 10 * 3600 + 5
+
+
+def test_events_on_an_earlier_subscription_of_the_pass_still_drop_the_time():
+    """From EARLIEST: events, a re-login, then nothing before the budget ends. The pass did read events."""
+    from app.handler import Deps
+    from tests import fakes
+
+    w = World(jobs=JOBS, read_budget_seconds=0.5, first_event_wait_seconds=5.0)
+    seed(w, read_at={t: _iso(time.time() - 5400) for t in TOPICS.values()})
+    checkpoint = w.s3.json("checkpoint.json")
+    del checkpoint["replay_ids"][DS_TOPIC]
+    w.s3.put_json("checkpoint.json", checkpoint)
+    w.sfdc.token()
+    w.sfdc.clock.advance(3600)  # an old token: a refusal logs in again
+
+    class EventsThenRefused:
+        def cancel(self):
+            pass
+
+        def __iter__(self):
+            yield fakes._response([(n, _unknown_job_event(60 * 3600)) for n in range(1, 6)])
+            raise RpcError(grpc.StatusCode.UNAUTHENTICATED, "bad token")
+
+    org = w.org
+
+    class Stub(fakes.FakeStub):
+        ds_calls = 0
+
+        def Subscribe(self, requests, metadata):
+            first = next(iter(requests))
+            if first.topic_name == DS_TOPIC:
+                Stub.ds_calls += 1
+                if Stub.ds_calls == 1:
+                    return EventsThenRefused()
+            return fakes.FakeCall(org, first.topic_name, 10**9)  # silent
+
+    w.deps = lambda: Deps(w.cfg, w.sfdc, w.pusher, w.store, lambda: (Stub(org), lambda: None))
+    w.invoke()
+    assert Stub.ds_calls == 2
+    assert replay_of(w, "data_stream") == 5  # inside the backlog read from EARLIEST
+    assert _read_at(w, "data_stream") is None
+
+
+def test_a_position_saved_mid_pass_after_a_rejection_does_not_keep_the_old_time_later(caplog):
+    """A mid-pass save can commit a position inside the EARLIEST backlog with the old time when a later
+    push fails; the next pass, stopped early inside that backlog, must not keep the time."""
+    w = World(jobs=JOBS, quiet_seconds=1.0)
+    seed(w, read_at={t: _iso(time.time() - 5400) for t in TOPICS.values()})
+    for n in range(350):
+        w.org.publish("data_stream", ds_event(n))
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.pusher.fail_on.add(2)
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    p1 = replay_of(w, "data_stream")
+    assert 0 < p1 < 350
+    checkpoint = w.s3.json("checkpoint.json")
+    checkpoint["push_retry_at"] = None  # the backoff is over
+    w.s3.put_json("checkpoint.json", checkpoint)
+    w.cfg.read_budget_seconds = 0.5
+    w.cfg.quiet_seconds = 5.0
+    w.org.batch_gap[DS_TOPIC] = 3.0
+    w.invoke()
+    assert replay_of(w, "data_stream") > p1
+    assert _read_at(w, "data_stream") is None
+
+
+def test_a_read_from_earliest_that_receives_nothing_before_the_budget_keeps_the_time():
+    """Nothing read in the pass: the position did not move, so the time stays as it was."""
+    w = World(jobs=JOBS, read_budget_seconds=0.5, first_event_wait_seconds=5.0)
+    ninety_minutes_ago = time.time() - 5400
+    seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
+    checkpoint = w.s3.json("checkpoint.json")
+    del checkpoint["replay_ids"][DS_TOPIC]
+    w.s3.put_json("checkpoint.json", checkpoint)
+    summary = w.invoke()  # nothing published: the first event wait outlasts the budget
+    assert summary["read"] == "budget"
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"]
+    assert _read_at(w, "data_stream") == pytest.approx(ninety_minutes_ago, abs=1)

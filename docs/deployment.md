@@ -786,11 +786,10 @@ keeps the events around it. The `invocation summary` line counts each one:
 In both cases the collector reads the channel again from the oldest event Salesforce keeps.
 
 `checkpoint.json` records, under `read_at`, when each channel was last read to its end. The time is
-updated at most once an hour and is never newer than the last event read on the channel. A read that
-stops before reaching the channel's end (for example at the end of the read budget) keeps the time
-without updating it; after the collector had to read the channel from the oldest event Salesforce
-keeps, such a read drops it. A read that receives nothing only keeps the time fresh while the
-collector runs.
+updated at most once an hour and is never newer than the last event read on the channel. It is
+dropped when a read receives events but stops before reaching the channel's end (for example at the
+end of the read budget while catching up on a backlog). A read that receives nothing only keeps the
+time fresh while the collector runs.
 
 A channel can therefore log `errors.replay_id_invalid` once although nothing was lost, when its saved
 position expires after it stayed quiet and:
@@ -800,7 +799,7 @@ position expires after it stayed quiet and:
 - the last event read on the channel had been created more than about two hours before it was read:
   on a first install that finds an old event Salesforce still keeps, or when the collector catches up
   after a pause;
-- the collector last read the channel from the oldest event Salesforce keeps and stopped before its end.
+- the last read that received events on the channel stopped before its end.
 
 In each case the channel keeps an older time, or none, until its next event or keep-alive. This errs on
 the side of reporting a possible gap, and it clears by itself with the channel's next event.
