@@ -126,6 +126,7 @@ class ChannelReader(threading.Thread):
         self.connected_at: float | None = None
         self.last_activity: float | None = None
         self.received_any = False
+        self.delivered_any = False  # an event or keep-alive was passed on (this subscription)
         self.subscribed_at: float | None = None  # epoch seconds of the current subscription
         # Outcome, read by the handler after the thread ends.
         self.caught_up = False  # stopped by the handler because the channel was read to its end
@@ -149,14 +150,15 @@ class ChannelReader(threading.Thread):
 
     @property
     def position_proven(self) -> bool:
-        """True when the current subscription received something (events or a keep-alive).
+        """True when the current subscription passed on an event or a keep-alive.
 
         From a saved replay id, Pub/Sub only answers on a stream it serves from that position, so a
         response shows Salesforce still keeps it; silence does not, since an expired position may go
         unanswered for a while. From EARLIEST, silence may be a retained backlog not delivered yet, and
-        such a read saves no position anyway.
+        such a read saves no position anyway. A response with neither carries nothing to read, so it
+        proves nothing.
         """
-        return self.received_any
+        return self.delivered_any
 
     @property
     def cancelled(self) -> bool:
@@ -264,7 +266,7 @@ class ChannelReader(threading.Thread):
         self.counters.inc("grpc_calls", "subscribe")
         self.connected_at = self.last_activity = time.monotonic()
         self.subscribed_at = time.time()
-        self.received_any = False
+        self.received_any = self.delivered_any = False
         log.info("subscribed", extra={"topic": self.topic, "from": "replay_id" if self.replay_id else "EARLIEST"})
         try:
             for resp in self._call:
@@ -283,10 +285,12 @@ class ChannelReader(threading.Thread):
                             log.exception("could not decode an event; skipping it", extra={"topic": self.topic})
                             decoded = None
                         self.undecodable_last = decoded is None
+                        self.delivered_any = True
                         self.replay_id = ev.replay_id
                         self.out.put((self.channel_type, decoded, base64.b64encode(ev.replay_id).decode()))
                 elif resp.latest_replay_id:
                     self.undecodable_last = False
+                    self.delivered_any = True
                     self.replay_id = resp.latest_replay_id
                     self.out.put((self.channel_type, None, base64.b64encode(resp.latest_replay_id).decode()))
                 if resp.pending_num_requested == 0:

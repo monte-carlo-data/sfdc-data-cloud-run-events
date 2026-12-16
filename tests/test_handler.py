@@ -3,8 +3,11 @@
 import base64
 import json
 import logging
+import threading
 import time
+from types import SimpleNamespace
 
+import grpc
 import pytest
 
 from app import handler as handler_module
@@ -1867,3 +1870,71 @@ def test_a_rejection_a_day_and_a_half_after_the_last_read_is_still_a_quiet_chann
     lines = _replay_lines(caplog)
     assert [r.levelno for r in lines] == [logging.WARNING] * 3
     assert all(40 * 3600 <= r.last_read_age_s < 40 * 3600 + 60 for r in lines)
+
+
+def test_a_last_event_without_a_creation_time_keeps_the_saved_read_time():
+    """Without a usable time for the last event read, the channel keeps the read time it had."""
+    w = World(jobs=JOBS)
+    ninety_minutes_ago = time.time() - 5400  # due for the hourly refresh
+    seed(w, read_at={t: _iso(ninety_minutes_ago) for t in TOPICS.values()})
+    w.org.events[DS_TOPIC].append((1, {**ds_event(1), "EventCreationDate": None}))  # no CreatedDate either
+    w.org._next = 2
+    w.invoke()
+    assert replay_of(w, "data_stream") == 1
+    assert _read_at(w, "data_stream") == pytest.approx(ninety_minutes_ago, abs=1)
+    assert abs(time.time() - _read_at(w, "search_index")) < 60  # the refresh did run for the others
+
+
+@pytest.mark.parametrize(
+    ("response", "proven"),
+    [
+        (SimpleNamespace(events=[], latest_replay_id=b"", pending_num_requested=1), False),
+        (SimpleNamespace(events=[], latest_replay_id=rid_bytes(4), pending_num_requested=1), True),
+    ],
+    ids=["empty_response", "keep_alive"],
+)
+def test_only_a_response_with_an_event_or_a_keep_alive_proves_the_position(response, proven):
+    """An empty response carries nothing for the handler to read: it proves nothing."""
+    import queue
+
+    from app.counters import Counters
+    from app.pubsub import ChannelReader
+
+    class Sfdc:
+        def grpc_metadata(self):
+            return (("accesstoken", "fake-token"),)
+
+    class OneResponse:
+        def __init__(self):
+            self.cancelled = threading.Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def __iter__(self):
+            yield response
+            self.cancelled.wait()
+            raise RpcError(grpc.StatusCode.CANCELLED)
+
+    class Stub:
+        def __init__(self):
+            self.subscribed = threading.Event()
+
+        def Subscribe(self, requests, metadata):
+            next(iter(requests))
+            self.subscribed.set()
+            return OneResponse()
+
+    stub = Stub()
+    out: queue.Queue = queue.Queue()
+    reader = ChannelReader(stub, Sfdc(), "data_stream", DS_TOPIC, None, out, Counters())
+    reader.replay_id = rid_bytes(4)  # from a saved position
+    reader.start()
+    assert stub.subscribed.wait(5)
+    deadline = time.monotonic() + 5
+    while not reader.received_any and time.monotonic() < deadline:
+        time.sleep(0.01)
+    reader.cancel_drained()
+    reader.join(timeout=2)
+    assert reader.received_any and reader.error is None
+    assert reader.position_proven is proven
