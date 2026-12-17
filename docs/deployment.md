@@ -891,7 +891,7 @@ Monte Carlo doesn't charge for the collector itself.
 
 The collector doesn't need a Monte Carlo agent. This section is only for an optional feature: if
 you run a Monte Carlo agent on AWS in the **same account and region** as the collector, you can
-let it read the collector's logs. It needs Monte Carlo agent v1.16.0 or later. Monte Carlo
+let it read the collector's logs. It needs Monte Carlo agent v1.15.10 or later. Monte Carlo
 support can then look at them through the agent while helping you, without asking you for
 exports. The agent reads `/montecarlo/sfdc-run-events` in its own account and region only; it
 can't reach a collector elsewhere.
@@ -930,7 +930,7 @@ If reading the logs fails, the error says which part is missing:
 | `sfdc-run-events logs are not enabled on this agent: add /montecarlo/sfdc-run-events to MCD_ALLOWED_LOG_GROUPS` | Add the log group to `MCD_ALLOWED_LOG_GROUPS` on the agent, as above |
 | `sfdc-run-events is not deployed, or the agent role cannot read the sfdc-run-events log group: set the agent role on the collector stack` | Deploy the collector's stack with the agent's role name (`MonteCarloAgentRoleName` / `monte_carlo_agent_role_name`) |
 | `sfdc-run-events is not deployed: its log group was not found in the agent's account and region` | The collector isn't deployed in the agent's account and region |
-| `agent too old to read sfdc-run-events logs; upgrade the agent` | Upgrade the Monte Carlo agent to v1.16.0 or later |
+| `agent too old to read sfdc-run-events logs; upgrade the agent` | Upgrade the Monte Carlo agent to v1.15.10 or later |
 
 It gives no write access and nothing outside the log group. The logs hold job names, run statuses,
 counts and error messages; the collector never logs credentials. Leave the parameter empty (the default) to
