@@ -1209,11 +1209,10 @@ read to its end within the last 48 hours, the collector tells these events from 
 creation time, logs `re-read events already collected after a rejected saved position` with their
 count in `reread_events`, and counts them in `replay.reread_events`. When the re-read ends at the
 rejected position itself, the collector doesn't save that position again, so the next run reads the
-channel from its oldest kept event once more; those events are counted and logged the same way.
-A large count on a busy channel
-can be followed by `RESOURCE_EXHAUSTED`; the collector then pauses reading (see
-[Troubleshooting](#troubleshooting)). In the run that logs `replay_id_invalid` the collector
-can't tell old events from new ones, so it doesn't count them.
+channel from its oldest kept event once more; those events are counted and logged the same way. A
+large count on a busy channel can be followed by `RESOURCE_EXHAUSTED`; the collector then pauses
+reading (see [Troubleshooting](#troubleshooting)). In the run that logs `replay_id_invalid` the
+collector can't tell old events from new ones, so it doesn't count them.
 
 `checkpoint.json` records, under `read_at`, when each channel was last read to its end. The time is
 updated at most once an hour and is never newer than the last event read on the channel. It is
