@@ -420,11 +420,14 @@ checksum check still applies.
 
 ## Run it in a VPC
 
+The VPC option is in the template and the module of the releases after 0.3.1. The template and the
+module of 0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
+
 If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
 security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
 CloudFormation, `subnet_ids` and `security_group_ids` with Terraform. Set both or neither: one
-without the other is refused. The
-function's role then also gets the EC2 permissions Lambda needs to create and delete the function's
+without the other is refused. The function's role then also gets the EC2 permissions Lambda needs
+to create and delete the function's
 network interfaces in those subnets (the same actions as the AWS managed policy
 `AWSLambdaVPCAccessExecutionRole`), and a statement that denies those actions to the function's own
 code, so only Lambda can use them.
@@ -473,29 +476,36 @@ paused and [run it once by hand](#start-paused-and-run-once-by-hand): a run that
 destination fails with a connection error or a timeout instead of an invocation summary with
 status `ok`.
 
-**Leaving the VPC or removing the deployment.** To take the function out of the VPC, deploy again
-with both values empty. Lambda then deletes the function's network interfaces, which can take up to
-20 minutes, and it uses the function's role to do it. Both tools remove the role's EC2 permissions
-in that same update, before Lambda is done, so the interfaces are left behind; `terraform destroy`
-does the same, as it deletes the role seconds after the function. Deleting a CloudFormation stack
-is different: CloudFormation waits, up to about 20 minutes, until the interfaces are deleted
-before it deletes the role, if you can call `ec2:DescribeNetworkInterfaces`. Interfaces left behind
-block deleting the subnets or security groups they use. To find them, look in
-the EC2 console under Network interfaces, or run this with the function's subnet ids (or use
-`Name=group-id,Values=sg-...` with its security groups):
+**Leaving the VPC or removing the deployment.** Lambda deletes the function's network interfaces
+after the function leaves the VPC or is deleted, which can take up to 20 minutes, and it uses the
+function's role to do it. When you take the function out of the VPC, both tools remove the role's
+EC2 permissions in that same update, before Lambda is done, so the interfaces are left behind;
+`terraform destroy` does the same, as it deletes the role seconds after the function. Deleting a
+CloudFormation stack is different: CloudFormation waits, up to about 20 minutes, until the
+interfaces are deleted before it deletes the role, if you can call
+`ec2:DescribeNetworkInterfaces`. Interfaces left behind block deleting the subnets or security
+groups they use.
 
-```bash
-aws ec2 describe-network-interfaces \
-    --filters Name=interface-type,Values=interface "Name=description,Values=AWS Lambda VPC ENI-*" \
-              Name=subnet-id,Values=subnet-0123456789abcdef0,subnet-0fedcba9876543210 \
-    --query 'NetworkInterfaces[].[NetworkInterfaceId,Status,Description]' --output text
-```
+To take the function out of the VPC, or after `terraform destroy`:
 
-While Lambda still manages an interface its type is `lambda` and it can't be deleted by hand. An
-interface Lambda has left behind has the type `interface`; delete it with
-`aws ec2 delete-network-interface --network-interface-id eni-...`. If the command returns nothing,
-wait 20 minutes and run it again. An interface that another function with the same subnets and
-security groups still uses is kept.
+1. With the function in the VPC, deploy again with both values empty (skip this step for
+   `terraform destroy`).
+2. Wait 20 minutes. While Lambda still manages an interface its type is `lambda` and it can't be
+   deleted by hand; an interface Lambda has left behind has the type `interface`.
+3. Find the interfaces left behind, in the EC2 console under Network interfaces, or with the
+   function's subnet ids (or `Name=group-id,Values=sg-...` with its security groups):
+
+   ```bash
+   aws ec2 describe-network-interfaces \
+       --filters Name=interface-type,Values=interface "Name=description,Values=AWS Lambda VPC ENI-*" \
+                 Name=subnet-id,Values=subnet-0123456789abcdef0,subnet-0fedcba9876543210 \
+       --query 'NetworkInterfaces[].[NetworkInterfaceId,Status,Description]' --output text
+   ```
+
+   If it returns nothing yet, wait a few more minutes and run it again. An interface that another
+   function with the same subnets and security groups still uses is kept, and isn't listed.
+4. Delete each one: `aws ec2 delete-network-interface --network-interface-id eni-...`.
+5. Only then delete the subnets or security groups, if you no longer need them.
 
 ## Write your own infrastructure code
 
@@ -1126,8 +1136,8 @@ with a `level` and a `msg`.
 | `TokenCheckIntervalSeconds` | `token_check_interval_seconds` | `300` | At most one check per this long, plus 30 seconds, after the last check, login or list refresh, whatever the events do: about every 6 minutes with the default; `0` never checks it |
 | `StateBucketName` | `state_bucket_name` | create one | Existing bucket for state |
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
-| `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)) |
-| `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets |
+| `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). Releases after 0.3.1 |
+| `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. Releases after 0.3.1 |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |
 | `LogRetentionDays` | `log_retention_days` | `30` | Log retention |
 | `PushStalledAlarmSeconds` | `push_stalled_alarm_seconds` | `1800` | How long runs may wait to reach Monte Carlo before the push-stalled alarm fires (minimum 300) |
