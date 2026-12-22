@@ -5,6 +5,9 @@
 #   requirements-dev.lock  everything for tests, lint and the stub generator (any OS)
 #   requirements.lock      what goes into the Lambda zip: requirements.txt without boto3, which the
 #                          Lambda runtime provides, pinned to the same versions as the dev lock
+#   deploy/container/runtime-client.lock
+#                          what a container image on a non-AWS base image adds: the Lambda runtime
+#                          interface client and boto3, pinned to the dev lock's boto3
 #
 # Needs uv (https://docs.astral.sh/uv/).
 set -euo pipefail
@@ -46,8 +49,21 @@ if ! diff <(pins requirements.lock) <(pins "$tmp/arm64.lock"); then
   exit 1
 fi
 
+# Container images on a base image other than AWS's add the runtime interface client and boto3
+# (deploy/container/Dockerfile). Same platforms and the same check as requirements.lock.
+uv pip compile "${common[@]}" --python-platform x86_64-manylinux_2_28 \
+  --constraint "$tmp/constraints.txt" --output-file deploy/container/runtime-client.lock \
+  deploy/container/runtime-client.in
+uv pip compile "${common[@]}" --python-platform aarch64-manylinux_2_28 \
+  --constraint "$tmp/constraints.txt" --output-file "$tmp/runtime-client-arm64.lock" \
+  deploy/container/runtime-client.in
+if ! diff <(pins deploy/container/runtime-client.lock) <(pins "$tmp/runtime-client-arm64.lock"); then
+  echo "error: x86_64 and arm64 resolve to different packages (diff above); runtime-client.lock can't serve both" >&2
+  exit 1
+fi
+
 # The inputs are temporary files; keep the annotations readable and stable.
 sed -E -i.bak -e "s|${tmp}/runtime.in|requirements.txt|g" -e "s#-c ${tmp}/constraints.txt(, )?##" \
-  -e 's/[ ,]+$//' requirements.lock
-rm -f requirements.lock.bak
-echo "Wrote requirements.lock and requirements-dev.lock"
+  -e 's/[ ,]+$//' requirements.lock deploy/container/runtime-client.lock
+rm -f requirements.lock.bak deploy/container/runtime-client.lock.bak
+echo "Wrote requirements.lock, requirements-dev.lock and deploy/container/runtime-client.lock"

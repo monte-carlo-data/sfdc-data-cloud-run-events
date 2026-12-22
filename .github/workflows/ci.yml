@@ -33,7 +33,7 @@ jobs:
           # version that is already pinned, which shouldn't fail unrelated changes.
           pins() { git show "HEAD:$1" | grep -E '^[A-Za-z0-9._-]+==' | sed 's/ .*//'; }
           scripts/lock.sh
-          for f in requirements.lock requirements-dev.lock; do
+          for f in requirements.lock requirements-dev.lock deploy/container/runtime-client.lock; do
             diff <(pins "$f") <(grep -E '^[A-Za-z0-9._-]+==' "$f" | sed 's/ .*//') \
               || { echo "::error::$f is out of date. Run scripts/lock.sh and commit the result."; exit 1; }
           done
@@ -112,3 +112,71 @@ jobs:
           name: zip-${{ matrix.arch }}
           path: dist/
           retention-days: 7
+
+  container:
+    name: Container image ${{ matrix.arch }}
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Pinned by digest (multi-architecture indexes), like scripts/smoke_test.sh.
+      LAMBDA_BASE: public.ecr.aws/lambda/python:3.12@sha256:3b27efb090c1ad77c7e0e0cd6fd8568ea4601c60499a35baa15de15018bd8da8
+      GENERIC_BASE: python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zip-${{ matrix.arch }}
+          path: dist
+      - name: Build both targets
+        run: |
+          docker buildx build --platform "${{ matrix.platform }}" --provenance=false --load \
+            -f deploy/container/Dockerfile --build-arg BASE_IMAGE="$LAMBDA_BASE" -t image:lambda .
+          docker buildx build --platform "${{ matrix.platform }}" --provenance=false --load \
+            -f deploy/container/Dockerfile --target generic --build-arg BASE_IMAGE="$GENERIC_BASE" \
+            -t image:generic .
+      - name: Same files as the zip
+        run: |
+          mkdir zip
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' dist/*.zip zip
+          for target in lambda generic; do
+            mkdir "$target"
+            cid="$(docker create image:$target)"
+            docker cp "$cid:/var/task/." "$target/"
+            docker rm "$cid" >/dev/null
+          done
+          # The lambda target holds exactly the zip. The generic target holds the zip's files
+          # unchanged, plus the runtime interface client and boto3.
+          diff -r zip lambda
+          generic="$(diff -r zip generic || true)"
+          if grep -v '^Only in generic: ' <<<"$generic"; then
+            echo "::error::The generic image differs from the zip (lines above)"; exit 1
+          fi
+          echo "Only in the generic image: $(sed 's/^Only in generic: //' <<<"$generic" | sort | tr '\n' ' ')"
+      - name: Import every module, as a non-root user on a read-only file system
+        run: |
+          for target in lambda generic; do
+            docker run --rm --user 993:990 --read-only -e AWS_DEFAULT_REGION=us-east-1 \
+              -e TARGET="$target" --entrypoint python3.12 "image:$target" -c '
+          import importlib, os, pkgutil, app
+          names = ["pubsub_api_pb2", "pubsub_api_pb2_grpc"]
+          names += [m.name for m in pkgutil.walk_packages(app.__path__, "app.")]
+          for name in names:
+              importlib.import_module(name)
+          if os.environ["TARGET"] == "generic":
+              import awslambdaric, boto3  # added by the generic target
+          if not callable(importlib.import_module("app.handler").handler):
+              raise SystemExit("app.handler.handler is missing or not callable")
+          print("imported", len(names), "modules")
+          '
+          done
