@@ -1,10 +1,14 @@
 """Resolves the CloudFormation template's conditions and rules for given parameter values.
 
-Covers the optional VPC placement: with SubnetIds and SecurityGroupIds empty the resources must be
-exactly those of the template before the VPC option, so upgrading a stack changes nothing. Those are
-in tests/cloudformation_without_vpc.json, the resolved resources of the template before the VPC
-option (run this file with --regenerate-snapshot TEMPLATE to write it again from another template).
-A change to the template that applies without a VPC must update that file in the same change.
+Covers the optional VPC placement. tests/cloudformation_without_vpc.json holds the expected
+resources of the current template with SubnetIds and SecurityGroupIds empty: the VPC parts must add
+nothing there, so leaving both empty never changes a stack. A change to the template that applies
+without a VPC must regenerate that file in the same change, from the current template with both
+values empty:
+
+    PYTHONPATH=. python tests/test_cloudformation.py --regenerate-snapshot
+
+and the diff of the file shows what the change does to a stack without a VPC.
 """
 
 import json
@@ -58,8 +62,8 @@ def _intrinsic(loader, suffix, node):
 _Loader.add_multi_constructor("!", _intrinsic)
 
 
-def _template(path=TEMPLATE):
-    return yaml.load(Path(path).read_text(), Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
+def _template():
+    return yaml.load(TEMPLATE.read_text(), Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
 
 
 def _params(template, **values):
@@ -147,7 +151,7 @@ def _vpc_statements(resources):
     return [s for s in policy["Statement"] if s.get("Sid", "").startswith("VpcNetwork")]
 
 
-def test_without_vpc_values_the_resources_are_those_before_the_vpc_option():
+def test_without_vpc_values_the_resources_are_the_expected_ones():
     template = _template()
     _, resources = _resolve(template)
     assert resources == json.loads(SNAPSHOT.read_text())
@@ -214,6 +218,6 @@ def test_parameter_patterns(name, good, bad):
     assert not re.fullmatch(pattern, bad)
 
 
-if __name__ == "__main__" and sys.argv[1:2] == ["--regenerate-snapshot"]:
-    _, resolved = _resolve(_template(sys.argv[2]))
+if __name__ == "__main__" and sys.argv[1:] == ["--regenerate-snapshot"]:
+    _, resolved = _resolve(_template())
     SNAPSHOT.write_text(json.dumps(resolved, indent=2, sort_keys=True) + "\n")
