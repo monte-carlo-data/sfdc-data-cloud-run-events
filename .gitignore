@@ -14,3 +14,7 @@ dist/
 *.p8
 *.p12
 *.pfx
+# Package mirror configuration (it can hold credentials) and pre-downloaded wheels for a container
+# image build (docs/deployment.md, "Build a container image").
+/pip.conf
+/wheels/

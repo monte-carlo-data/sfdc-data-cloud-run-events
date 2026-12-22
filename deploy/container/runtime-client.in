@@ -1,0 +1,5 @@
+# Only for container images on a base image that is not an AWS Lambda base image: the AWS Lambda
+# runtime interface client, and the AWS SDK that the Lambda runtime would otherwise provide.
+# Exact versions and hashes live in runtime-client.lock (scripts/lock.sh).
+awslambdaric
+boto3
