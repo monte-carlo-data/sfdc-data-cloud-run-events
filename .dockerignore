@@ -1,8 +1,8 @@
 # The container build (deploy/container/Dockerfile) only needs these. Everything else, including
 # local files such as .env, stays out of the build context.
 *
-!app/
-!proto/
+!app/**/*.py
+!proto/pubsub_api.proto
 !requirements.lock
 !requirements-dev.lock
 !deploy/container/runtime-client.lock

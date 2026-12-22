@@ -121,9 +121,11 @@ jobs:
         include:
           - arch: arm64
             platform: linux/arm64
+            machine: aarch64
             runner: ubuntu-24.04-arm
           - arch: x86_64
             platform: linux/amd64
+            machine: x86_64
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     env:
@@ -162,7 +164,12 @@ jobs:
           if grep -v '^Only in generic: ' <<<"$generic"; then
             echo "::error::The generic image differs from the zip (lines above)"; exit 1
           fi
-          echo "Only in the generic image: $(sed 's/^Only in generic: //' <<<"$generic" | sort | tr '\n' ' ')"
+          added="$(sed 's/^Only in generic: //' <<<"$generic" | sed -E 's/-[0-9][^/]*\.dist-info$/.dist-info/' | LC_ALL=C sort | tr '\n' ' ')"
+          expected="awslambdaric awslambdaric.dist-info boto3 boto3.dist-info botocore botocore.dist-info dateutil jmespath jmespath.dist-info python_dateutil.dist-info runtime_client.cpython-312-${{ matrix.machine }}-linux-gnu.so s3transfer s3transfer.dist-info simplejson simplejson.dist-info six.dist-info six.py snapshot_restore_py.dist-info snapshot_restore_py.py urllib3 urllib3.dist-info "
+          if [ "$added" != "$expected" ]; then
+            echo "::error::The generic image adds other files than the runtime client and boto3"
+            echo "added:    $added"; echo "expected: $expected"; exit 1
+          fi
       - name: Import every module, as a non-root user on a read-only file system
         run: |
           for target in lambda generic; do
@@ -179,4 +186,33 @@ jobs:
               raise SystemExit("app.handler.handler is missing or not callable")
           print("imported", len(names), "modules")
           '
+          done
+      - name: Lambda's runtime reaches the handler (runtime interface emulator)
+        run: |
+          # The generic image has no emulator: use the one in the Lambda base image, and start the
+          # image's own entrypoint and command through it.
+          mkdir rie
+          cid="$(docker create "$LAMBDA_BASE")"
+          docker cp "$cid:/usr/local/bin/aws-lambda-rie" rie/
+          docker rm "$cid" >/dev/null
+          env=(-e AWS_REGION=us-east-1 -e AWS_EC2_METADATA_DISABLED=true -e DRY_RUN=true
+            -e SFDC_SECRET_ARN=arn:aws:secretsmanager:us-east-1:111122223333:secret:example
+            -e STATE_S3_URI=s3://example-bucket/state/)
+          for target in lambda generic; do
+            if [ "$target" = lambda ]; then
+              docker run -d --name "$target" -p 9000:8080 "${env[@]}" image:lambda
+            else
+              mapfile -t cmd < <(docker image inspect image:generic --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' | jq -r '.[]')
+              docker run -d --name "$target" -p 9000:8080 "${env[@]}" -v "$PWD/rie:/aws-lambda:ro" \
+                --entrypoint /aws-lambda/aws-lambda-rie image:generic "${cmd[@]}"
+            fi
+            out="$(curl -s --retry 10 --retry-all-errors --retry-delay 1 \
+              http://localhost:9000/2015-03-31/functions/function/invocations -d '{}')"
+            docker logs "$target" 2>&1 | tail -n 20
+            docker rm -f "$target" >/dev/null
+            echo "$out" | head -c 600; echo
+            # No AWS credentials: the handler runs and stops at reading the Salesforce secret.
+            if ! grep -q '"errorType": "NoCredentialsError"' <<<"$out" || ! grep -q '/var/task/app/handler.py' <<<"$out"; then
+              echo "::error::The $target image did not reach app.handler.handler"; exit 1
+            fi
           done

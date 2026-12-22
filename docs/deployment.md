@@ -620,33 +620,60 @@ the contents are the same but the bytes are not. To compare contents rather than
 
 ## Build a container image
 
-If your account can only run container images built from your own base images, you can build the
-collector as a container image and deploy the Lambda function from it (package type `Image`)
-instead of from the zip. The function still runs on Lambda; only the way its code is delivered
-changes. `deploy/container/Dockerfile` builds it, with the base image as a build argument.
+If your account can only run container images built from your own base images, build the collector
+as a container image and deploy the Lambda function from it (package type `Image`) instead of from
+the zip. The function still runs on Lambda, with the same settings; only the way its code is
+delivered changes. The image needs release files that 0.3.1 and earlier don't have
+(`deploy/container/`), so build from a release that contains that folder.
+
+Steps: build the image from your base image, check it locally, push it to Amazon ECR, deploy the
+function from its digest, and repeat for each upgrade.
+
+### What the image contains
+
+`deploy/container/Dockerfile` has two targets; you pass your base image as `BASE_IMAGE` (required,
+there is no default):
 
 | Your base image | Build target | What the Dockerfile adds |
 |---|---|---|
 | An AWS Lambda Python 3.12 base image (`public.ecr.aws/lambda/python:3.12`), or an image built from one | `lambda` (the default) | Exactly the files of the release zip, in `/var/task`, and the command `app.handler.handler` |
 | Any other Linux image with Python 3.12 | `generic` | The same files, plus the AWS Lambda runtime interface client (`awslambdaric`) and `boto3`, pinned with hashes in `deploy/container/runtime-client.lock`; entrypoint `python3.12 -m awslambdaric`, command `app.handler.handler` |
 
-A base image for the `generic` target needs Linux with glibc 2.34 or later (not Alpine or another
-musl-based image) and Python 3.12 as `python3.12` on the `PATH`. The build installs the packages
-in `BUILD_IMAGE` (by default the base image), which needs Python 3.12 with `pip` and `venv`; pass
-another image as `--build-arg BUILD_IMAGE=<image>` if your base image has no `pip`. Lambda runs
-the image as a non-root user on a read-only file system; everything the Dockerfile adds is readable
-by all users.
+The `generic` target carries its own `boto3` because the zip relies on the one in Lambda's
+runtime. It is the version the tests run with, which can be newer than the Lambda runtime's.
 
-You need Docker 25 or later with `buildx`. Build one image per architecture, and deploy it to a
-function of the same architecture: Lambda does not run multi-architecture images, and some
-dependencies contain compiled code. `--provenance=false` is required for Lambda.
+A base image for the `generic` target needs Linux with glibc 2.34 or later (not Alpine or another
+musl-based image) and Python 3.12 as `python3.12` on the `PATH`. It needs no CA certificates: the
+collector and `boto3` use the certificate bundles of the packages in the image. Any `USER` works:
+the build installs as root, the final image keeps your base image's user, and Lambda runs it as its
+own non-root user on a read-only file system (everything the Dockerfile adds is readable by all
+users). Both targets end by importing the collector on the final image, so a base image that can't
+run it fails the build (for example `ImportError: cannot import name 'cygrpc'` on Alpine).
+
+The packages are installed in `BUILD_IMAGE`, by default the same image as `BASE_IMAGE`. It needs
+Python 3.12 with `pip` and `venv`; if your base image has no `pip`, pass another of your images as
+`--build-arg BUILD_IMAGE=<image>`. Nothing from it reaches the final image except the installed
+files.
+
+The `generic` target adds packages that the release zip and `NOTICE` don't include (`awslambdaric`,
+`simplejson`, `snapshot-restore-py`, `boto3`, `botocore`, `s3transfer`, `jmespath`,
+`python-dateutil`, `six`, `urllib3`). Each comes under its own licence, kept in its `*.dist-info`
+folder in the image.
+
+### Build it
+
+You need Docker 25 or later with `buildx`. Build from a clean clone: the build context takes the
+`.py` files under `app/`, so a stray local file there would reach the image (the checks below would
+show it). Build one image per architecture and deploy it to a function of the same architecture:
+Lambda does not run multi-architecture images, and some dependencies contain compiled code.
+`--provenance=false` is required for Lambda.
 
 ```bash
 git clone https://github.com/monte-carlo-data/sfdc-data-cloud-run-events.git
 cd sfdc-data-cloud-run-events
 git checkout v<version>
 
-# An AWS Lambda base image, or one built from it:
+# An AWS Lambda Python 3.12 base image, or one built from it:
 docker buildx build --platform linux/arm64 --provenance=false --load \
   -f deploy/container/Dockerfile --build-arg BASE_IMAGE=<your base image> \
   -t sfdc-run-events:<version>-arm64 .
@@ -681,14 +708,16 @@ the image, so it can hold mirror credentials, and the hashes are checked whateve
   done'
   ```
 
-  The `--platform` options pick the wheels for the target architecture whatever machine downloads
-  them, and only wheels that run with glibc 2.34 (the Lambda base image's). `requirements-dev.lock`
-  holds the build-only tools (`grpcio-tools` and a pinned `pip`), which don't reach the image.
-  Then build with a `pip.conf` holding `[global]`, `no-index = true` and `find-links = /wheels`,
-  adding `--build-context wheels=./wheels --secret id=pipconf,src=pip.conf`
-  to the build command. That build needs no network apart from pulling the base image.
+  Any machine with Python 3.12 and `pip` can run the same `pip download` commands: the `--platform`
+  options pick the wheels for the target architecture and glibc 2.34 whatever machine downloads
+  them. `requirements-dev.lock` holds the build-only tools (`grpcio-tools` and a pinned `pip`),
+  which don't reach the image. Then build with a `pip.conf` holding `[global]`, `no-index = true`
+  and `find-links = /wheels`, adding `--build-context wheels=./wheels --secret id=pipconf,src=pip.conf`
+  to the build command. That build needs no network apart from pulling your base image.
 
-**Check the image before you deploy it.** These run locally and make no AWS calls.
+### Check it before you deploy it
+
+These run locally and make no AWS calls.
 
 - Its files match the release zip of the same version and architecture (check the zip as in
   [Verify a release](#verify-a-release)):
@@ -702,23 +731,34 @@ the image, so it can hold mirror credentials, and the hashes are checked whateve
   ```
 
   For the `lambda` target, `diff` prints nothing, apart from any files your own base image already
-  had in `/var/task`. For `generic`, it prints only `Only in image:`
-  lines for the runtime interface client, `boto3` and their dependencies (`awslambdaric`,
-  `runtime_client.cpython-312-*.so`, `simplejson`, `snapshot_restore_py.py`, `boto3`, `botocore`,
-  `s3transfer`, `jmespath`, `dateutil`, `six.py`, `urllib3` and their `*.dist-info` folders).
-- Lambda's runtime starts it and calls the handler. AWS Lambda base images include the
-  [runtime interface emulator](https://github.com/aws/aws-lambda-runtime-interface-emulator); for a
-  `generic` image, copy it out of `public.ecr.aws/lambda/python:3.12`
-  (`docker cp <container>:/usr/local/bin/aws-lambda-rie`), mount it and start the image with
-  `--entrypoint /aws-lambda/aws-lambda-rie <image> python3.12 -m awslambdaric app.handler.handler`.
+  had in `/var/task`. For `generic`, it prints only `Only in image:` lines for the packages listed
+  above (`awslambdaric`, `runtime_client.cpython-312-*.so`, `simplejson`, `snapshot_restore_py.py`,
+  `boto3`, `botocore`, `s3transfer`, `jmespath`, `dateutil`, `six.py`, `urllib3` and their
+  `*.dist-info` folders).
+- Lambda's runtime starts it and calls the handler, under the
+  [runtime interface emulator](https://github.com/aws/aws-lambda-runtime-interface-emulator):
 
   ```bash
-  docker run --rm -d --name sfdc-test --platform linux/arm64 -p 9000:8080 \
-    -e AWS_REGION=us-east-1 -e AWS_EC2_METADATA_DISABLED=true \
-    -e SFDC_SECRET_ARN=arn:aws:secretsmanager:us-east-1:111122223333:secret:example \
-    -e STATE_S3_URI=s3://example-bucket/state/ -e DRY_RUN=true \
+  vars=(-e AWS_REGION=us-east-1 -e AWS_EC2_METADATA_DISABLED=true -e DRY_RUN=true
+    -e SFDC_SECRET_ARN=arn:aws:secretsmanager:us-east-1:111122223333:secret:example
+    -e STATE_S3_URI=s3://example-bucket/state/)
+
+  # lambda target: AWS Lambda base images include the emulator.
+  docker run --rm -d --name sfdc-test --platform linux/arm64 -p 9000:8080 "${vars[@]}" \
     sfdc-run-events:<version>-arm64
-  curl -s http://localhost:9000/2015-03-31/functions/function/invocations -d '{}'
+
+  # generic target: copy the emulator out of an AWS Lambda base image (or download it from the
+  # link above) and start the image's entrypoint and command through it.
+  mkdir -p rie
+  cid=$(docker create --platform linux/arm64 public.ecr.aws/lambda/python:3.12)
+  docker cp "$cid:/usr/local/bin/aws-lambda-rie" rie/ && docker rm "$cid"
+  docker run --rm -d --name sfdc-test --platform linux/arm64 -p 9000:8080 "${vars[@]}" \
+    -v "$PWD/rie:/aws-lambda:ro" --entrypoint /aws-lambda/aws-lambda-rie \
+    sfdc-run-events:<version>-arm64 python3.12 -m awslambdaric app.handler.handler
+
+  # Then, for either:
+  curl -s --retry 10 --retry-all-errors --retry-delay 1 \
+    http://localhost:9000/2015-03-31/functions/function/invocations -d '{}'
   docker stop sfdc-test
   ```
 
@@ -727,8 +767,13 @@ the image, so it can hold mirror credentials, and the hashes are checked whateve
   Salesforce secret. `Runtime.ImportModuleError` or `exec format error` means a broken image or
   the wrong architecture.
 
-**Push it to Amazon ECR** in the function's region, preferably to a repository with immutable
-tags, and note the digest `docker push` prints:
+### Push it to Amazon ECR
+
+Use a repository in the function's region, preferably with immutable tags. Lambda does not support
+Amazon ECR FIPS endpoints: the repository URI must not contain `ecr-fips`. Whoever pushes needs
+`ecr:GetAuthorizationToken`, and on the repository `ecr:BatchCheckLayerAvailability`,
+`ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage` and
+`ecr:BatchGetImage`.
 
 ```bash
 aws ecr get-login-password --region us-east-1 \
@@ -737,42 +782,83 @@ docker tag sfdc-run-events:<version>-arm64 111122223333.dkr.ecr.us-east-1.amazon
 docker push 111122223333.dkr.ecr.us-east-1.amazonaws.com/mc-sfdc-run-events:<version>-arm64
 ```
 
-Lambda must be able to pull it: with the repository in the function's account, either a
-repository policy statement allowing the `lambda.amazonaws.com` service principal
-`ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer`, or those two actions in the identity policy
-of whoever deploys. Lambda adds the repository statement itself when the deployer also has
-`ecr:GetRepositoryPolicy` and `ecr:SetRepositoryPolicy`. The deployer needs `ecr:BatchGetImage`
-and `ecr:GetDownloadUrlForLayer` in any case; the function's role needs no ECR permission. For a
-repository in another account, see
-[Amazon ECR cross-account permissions](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#configuration-images-xaccount-permissions).
-Keep every image a function uses: if it is deleted, the function fails.
+`docker push` prints the image digest; deploy by digest (`<repository URI>@sha256:<digest>`).
 
-**Deploy the function from it.** The CloudFormation template and the Terraform module deploy the
-zip only. Create the same resources with your own infrastructure code, changing only the function's
-code settings:
+**Let Lambda pull it.** Give the repository this policy before you create the function (with the
+repository in the function's account):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LambdaECRImageRetrievalPolicy",
+      "Effect": "Allow",
+      "Principal": { "Service": "lambda.amazonaws.com" },
+      "Action": ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
+    }
+  ]
+}
+```
+
+```bash
+aws ecr set-repository-policy --region us-east-1 --repository-name mc-sfdc-run-events \
+  --policy-text file://policy.json
+```
+
+If the repository has no such statement, Lambda tries to add it when the function is created, which
+works only if whoever creates the function has `ecr:GetRepositoryPolicy` and
+`ecr:SetRepositoryPolicy`; set it beforehand when the deployer can't have those. AWS's alternative
+is to grant the two actions in the identity-based policy of the function's execution role instead
+of the repository policy. AWS also lists `ecr:GetRepositoryPolicy`, `ecr:SetRepositoryPolicy`,
+`ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` among the permissions of whoever creates the
+function. For a repository in another account, both sides must allow the pull: see
+[Amazon ECR permissions](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#gettingstarted-images-permissions).
+Keep every image a function uses: Lambda fetches it again from time to time, and the function fails
+if it is gone.
+
+### Deploy the function from it
+
+The CloudFormation template and the Terraform module deploy the zip only. Deploy the image with
+your own copy of them, changing only the function's code:
 
 | Setting | Zip | Image |
 |---|---|---|
 | Package type | `Zip` | `PackageType: Image` / `package_type = "Image"` |
 | Code | `Code.S3Bucket` and `S3Key` / `filename` | `Code.ImageUri` / `image_uri`: `<repository URI>@sha256:<digest>` |
-| Handler | `app.handler.handler` | Not set; the image's command is `app.handler.handler` (optionally `ImageConfig.Command` / `image_config { command }` with the same value) |
+| Handler | `app.handler.handler` | Not set; `ImageConfig: { Command: [app.handler.handler] }` / `image_config { command = ["app.handler.handler"] }` (the image's own command has the same value) |
 | Runtime | `python3.12` | Not set (Lambda rejects a runtime for an image) |
 | Architecture | `arm64` or `x86_64` | The image's architecture |
+
+What to remove from your copy:
+
+- **CloudFormation** (`deploy/cloudformation/sfdc-run-events.yaml`): `Runtime` and `Handler` on
+  the function; `Code.S3Bucket` and `Code.S3Key` (replace with `Code.ImageUri`); the
+  `PackageS3Bucket`, `PackageS3Key` and `PackageVersion` parameters and their entries in the
+  parameter groups; the `DefaultPackageKey` condition. Keep `Architecture`.
+- **Terraform** (`deploy/terraform`): `runtime`, `handler`, `filename` and `source_code_hash` on
+  `aws_lambda_function.this`, and its `lifecycle` precondition on the zip's checksum; `package.tf`
+  and `fetch_package.sh`; the `package_version`, `package_sha256`, `package_url` and
+  `package_path` variables; the `hashicorp/external` provider in `versions.tf`. Keep
+  `architecture`.
 
 Everything else stays as in the template of the same version: 512 MB, 50 s timeout, reserved
 concurrency 1, the log group and `Text` log format, the environment variables, the asynchronous
 invoke configuration and the schedule with no retries, both IAM roles, the state bucket, the metric
-filter and the alarms (see [What gets created](#what-gets-created)). Lambda can't change an existing
-function from zip to image: to move, create the image function under a new name (or remove the
-old one first) with the same state bucket (`StateBucketName` / `state_bucket_name`), and never run
-both at once.
+filter and the alarms (see [What gets created](#what-gets-created)). The deployer needs no
+`s3:GetObject` on a zip. Lambda can't change an existing function from zip to image: to move,
+create the image function under a new name (or remove the old one first) with the same state
+bucket (`StateBucketName` / `state_bucket_name`), and never run both at once. A new image function
+is `Pending` for a few seconds before it can run.
 
-**Upgrade** by building the new release's tag, checking it against the new zip, pushing it under a
-new tag and pointing the function at the new digest (`ImageUri` / `image_uri`, or
+### Upgrade
+
+Build the new release's tag (from your current base image), check it against the new zip, push it
+under a new tag and point the function at the new digest (`ImageUri` / `image_uri`, or
 `aws lambda update-function-code --function-name <name> --image-uri <repository URI>@sha256:<digest>`).
 Lambda resolves a tag to a digest when you deploy, so pushing to an existing tag doesn't update the
-function. Apply the new release's template or module changes to your own code too. Roll back by
-deploying the previous digest.
+function. Apply the new release's template or module changes to your copy too. Roll back by
+deploying the previous digest. Rebuild the same way when you update your base image.
 
 ## Remove it
 
