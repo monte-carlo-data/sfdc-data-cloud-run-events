@@ -128,6 +128,7 @@ jobs:
             machine: x86_64
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
       # Pinned by digest (multi-architecture indexes), like scripts/smoke_test.sh.
       LAMBDA_BASE: public.ecr.aws/lambda/python:3.12@sha256:3b27efb090c1ad77c7e0e0cd6fd8568ea4601c60499a35baa15de15018bd8da8
@@ -206,8 +207,8 @@ jobs:
               docker run -d --name "$target" -p 9000:8080 "${env[@]}" -v "$PWD/rie:/aws-lambda:ro" \
                 --entrypoint /aws-lambda/aws-lambda-rie image:generic "${cmd[@]}"
             fi
-            out="$(curl -s --retry 10 --retry-all-errors --retry-delay 1 \
-              http://localhost:9000/2015-03-31/functions/function/invocations -d '{}')"
+            out="$(curl -s --max-time 60 --retry 10 --retry-all-errors --retry-delay 1 \
+              http://localhost:9000/2015-03-31/functions/function/invocations -d '{}' || true)"
             docker logs "$target" 2>&1 | tail -n 20
             docker rm -f "$target" >/dev/null
             echo "$out" | head -c 600; echo

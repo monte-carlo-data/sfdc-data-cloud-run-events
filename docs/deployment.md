@@ -636,7 +636,7 @@ there is no default):
 
 | Your base image | Build target | What the Dockerfile adds |
 |---|---|---|
-| An AWS Lambda Python 3.12 base image (`public.ecr.aws/lambda/python:3.12`), or an image built from one | `lambda` (the default) | Exactly the files of the release zip, in `/var/task`, and the command `app.handler.handler` |
+| An AWS Lambda Python 3.12 base image (`public.ecr.aws/lambda/python:3.12`), or an image built from one | `lambda` (the default) | The files of the release zip, with the same content, in `/var/task`, and the command `app.handler.handler` |
 | Any other Linux image with Python 3.12 | `generic` | The same files, plus the AWS Lambda runtime interface client (`awslambdaric`) and `boto3`, pinned with hashes in `deploy/container/runtime-client.lock`; entrypoint `python3.12 -m awslambdaric`, command `app.handler.handler` |
 
 The `generic` target carries its own `boto3` because the zip relies on the one in Lambda's
@@ -658,7 +658,9 @@ files.
 The `generic` target adds packages that the release zip and `NOTICE` don't include (`awslambdaric`,
 `simplejson`, `snapshot-restore-py`, `boto3`, `botocore`, `s3transfer`, `jmespath`,
 `python-dateutil`, `six`, `urllib3`). Each comes under its own licence, kept in its `*.dist-info`
-folder in the image.
+folder in the image: Apache-2.0 for `awslambdaric`, `snapshot-restore-py`, `boto3`, `botocore` and
+`s3transfer`; MIT for `jmespath`, `six` and `urllib3`; MIT or AFL-2.1 for `simplejson`; BSD or
+Apache-2.0 for `python-dateutil`.
 
 ### Build it
 
@@ -683,6 +685,10 @@ docker buildx build --platform linux/arm64 --provenance=false --load \
   -f deploy/container/Dockerfile --target generic --build-arg BASE_IMAGE=<your base image> \
   -t sfdc-run-events:<version>-arm64 .
 ```
+
+Without `BASE_IMAGE`, the build stops with `base name (${BUILD_IMAGE}) should not be blank`
+(`BUILD_IMAGE` defaults to `BASE_IMAGE`). A successful build prints three `InvalidDefaultArgInFrom`
+warnings because `BASE_IMAGE` and `BUILD_IMAGE` have no default; they are expected.
 
 For x86_64, use `--platform linux/amd64`. Every package is installed from a lock file with hash
 checking, as the same prebuilt wheels `scripts/build.sh` puts in the zip.
@@ -748,7 +754,8 @@ These run locally and make no AWS calls.
     sfdc-run-events:<version>-arm64
 
   # generic target: copy the emulator out of an AWS Lambda base image (or download it from the
-  # link above) and start the image's entrypoint and command through it.
+  # link above, save it as rie/aws-lambda-rie and chmod +x it) and start the image's entrypoint
+  # and command through it.
   mkdir -p rie
   cid=$(docker create --platform linux/arm64 public.ecr.aws/lambda/python:3.12)
   docker cp "$cid:/usr/local/bin/aws-lambda-rie" rie/ && docker rm "$cid"
@@ -810,9 +817,10 @@ If the repository has no such statement, Lambda tries to add it when the functio
 works only if whoever creates the function has `ecr:GetRepositoryPolicy` and
 `ecr:SetRepositoryPolicy`; set it beforehand when the deployer can't have those. AWS's alternative
 is to grant the two actions in the identity-based policy of the function's execution role instead
-of the repository policy. AWS also lists `ecr:GetRepositoryPolicy`, `ecr:SetRepositoryPolicy`,
-`ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` among the permissions of whoever creates the
-function. For a repository in another account, both sides must allow the pull: see
+of the repository policy. Whoever creates or updates the function needs `ecr:BatchGetImage` and
+`ecr:GetDownloadUrlForLayer` on the repository; according to AWS, it needs
+`ecr:GetRepositoryPolicy` and `ecr:SetRepositoryPolicy` only if Lambda is to add the statement
+itself. For a repository in another account, both sides must allow the pull: see
 [Amazon ECR permissions](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#gettingstarted-images-permissions).
 Keep every image a function uses: Lambda fetches it again from time to time, and the function fails
 if it is gone.
@@ -840,7 +848,9 @@ What to remove from your copy:
   `aws_lambda_function.this`, and its `lifecycle` precondition on the zip's checksum; `package.tf`
   and `fetch_package.sh`; the `package_version`, `package_sha256`, `package_url` and
   `package_path` variables; the `hashicorp/external` provider in `versions.tf`. Keep
-  `architecture`.
+  `architecture`. Declare an `image_uri` variable (or set the URI directly), and drop the
+  `package_*` arguments from your own module calls and tests (the module's `examples/` and
+  `tests/` pass them).
 
 Everything else stays as in the template of the same version: 512 MB, 50 s timeout, reserved
 concurrency 1, the log group and `Text` log format, the environment variables, the asynchronous

@@ -33,6 +33,8 @@ The Terraform module is in [`deploy/terraform`](deploy/terraform); reference it 
 | `proto/pubsub_api.proto` | Salesforce's Pub/Sub API definition; the client is generated from it at build time |
 | `deploy/cloudformation/` | CloudFormation template |
 | `deploy/terraform/` | Terraform module, with plan-only tests in `tests/` and an example in `examples/` |
+| `deploy/container/` | Dockerfile to build the collector as a Lambda container image from your own base image (see [Build a container image](docs/deployment.md#build-a-container-image)) |
+| `.dockerignore` | Limits the image's build context to the files it needs |
 | `requirements.txt` | Direct runtime dependencies |
 | `requirements.lock` | Every runtime dependency pinned by version and hash; what goes into the zip |
 | `requirements-dev.lock` | Same, plus test, lint and build tools |
