@@ -32,6 +32,8 @@ ARG BUILD_IMAGE=${BASE_IMAGE}
 FROM scratch AS wheels
 
 FROM ${BUILD_IMAGE} AS build
+# Hardened images often end with a non-root USER; this stage writes to / and is never shipped.
+USER root
 ARG TARGETARCH
 WORKDIR /src
 COPY requirements.lock requirements-dev.lock ./

@@ -670,19 +670,20 @@ the image, so it can hold mirror credentials, and the hashes are checked whateve
 
   ```bash
   m=aarch64
-  docker run --rm --platform linux/arm64 -v "$PWD:/repo:ro" -v "$PWD/wheels:/wheels" -e m=$m python:3.12-slim sh -c '
+  mkdir -p wheels
+  docker run --rm -v "$PWD:/repo:ro" -v "$PWD/wheels:/wheels" -e m=$m python:3.12-slim sh -c '
   set -e
-  pip download --require-hashes --no-deps --only-binary=:all: -d /wheels -r /repo/requirements-dev.lock
-  for lock in /repo/requirements.lock /repo/deploy/container/runtime-client.lock; do
+  for lock in /repo/requirements-dev.lock /repo/requirements.lock /repo/deploy/container/runtime-client.lock; do
     pip download --require-hashes --no-deps --only-binary=:all: \
       --implementation cp --python-version 3.12 \
       --platform manylinux_2_34_$m --platform manylinux_2_28_$m --platform manylinux2014_$m \
-      -d /wheels -r $lock
+      --platform any -d /wheels -r $lock
   done'
   ```
 
-  `requirements-dev.lock` holds the build-only tools (`grpcio-tools` and a pinned `pip`), which
-  don't reach the image. Then build with a `pip.conf` holding `[global]`, `no-index = true` and
+  The `--platform` options pick the wheels for the target architecture whatever machine downloads
+  them, and only wheels that run with glibc 2.34 (the Lambda base image's). `requirements-dev.lock`
+  holds the build-only tools (`grpcio-tools` and a pinned `pip`), which don't reach the image. Then build with a `pip.conf` holding `[global]`, `no-index = true` and
   `find-links = /wheels`, adding `--build-context wheels=./wheels --secret id=pipconf,src=pip.conf`
   to the build command. That build needs no network apart from pulling the base image.
 
@@ -699,7 +700,8 @@ the image, so it can hold mirror credentials, and the hashes are checked whateve
   diff -r zip image
   ```
 
-  For the `lambda` target, `diff` prints nothing. For `generic`, it prints only `Only in image:`
+  For the `lambda` target, `diff` prints nothing, apart from any files your own base image already
+  had in `/var/task`. For `generic`, it prints only `Only in image:`
   lines for the runtime interface client, `boto3` and their dependencies (`awslambdaric`,
   `runtime_client.cpython-312-*.so`, `simplejson`, `snapshot_restore_py.py`, `boto3`, `botocore`,
   `s3transfer`, `jmespath`, `dateutil`, `six.py`, `urllib3` and their `*.dist-info` folders).
