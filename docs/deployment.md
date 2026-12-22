@@ -683,8 +683,9 @@ the image, so it can hold mirror credentials, and the hashes are checked whateve
 
   The `--platform` options pick the wheels for the target architecture whatever machine downloads
   them, and only wheels that run with glibc 2.34 (the Lambda base image's). `requirements-dev.lock`
-  holds the build-only tools (`grpcio-tools` and a pinned `pip`), which don't reach the image. Then build with a `pip.conf` holding `[global]`, `no-index = true` and
-  `find-links = /wheels`, adding `--build-context wheels=./wheels --secret id=pipconf,src=pip.conf`
+  holds the build-only tools (`grpcio-tools` and a pinned `pip`), which don't reach the image.
+  Then build with a `pip.conf` holding `[global]`, `no-index = true` and `find-links = /wheels`,
+  adding `--build-context wheels=./wheels --secret id=pipconf,src=pip.conf`
   to the build command. That build needs no network apart from pulling the base image.
 
 **Check the image before you deploy it.** These run locally and make no AWS calls.
