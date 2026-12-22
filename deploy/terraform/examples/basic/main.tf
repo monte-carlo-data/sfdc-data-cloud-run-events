@@ -6,11 +6,11 @@ provider "aws" {
 }
 
 module "sfdc_run_events" {
-  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.3.1"
+  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.4.0"
 
-  package_version = "0.3.1"
+  package_version = "0.4.0"
   architecture    = "arm64"
-  # From sfdc-run-events-0.3.1-arm64.zip.sha256 on the release page.
+  # From sfdc-run-events-0.4.0-arm64.zip.sha256 on the release page.
   package_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
   salesforce_secret_arn  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:example/salesforce-AbCdEf"
