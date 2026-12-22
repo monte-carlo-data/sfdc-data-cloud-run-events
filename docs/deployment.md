@@ -704,9 +704,6 @@ the contents are the same but the bytes are not. To compare contents rather than
 **CloudFormation:** `aws cloudformation delete-stack --stack-name mc-sfdc-run-events`. The state
 bucket is kept, with its settings, so a new stack can continue from it (`StateBucketName`).
 
-In a VPC, Lambda removes the function's network interfaces some minutes after the function is
-deleted; until then the subnets and security groups can't be deleted.
-
 **Terraform:** `terraform destroy` deletes the bucket's settings (public access block, HTTPS-only
 policy, versioning, encryption) before it reaches the bucket itself, and then stops at the bucket
 if it holds objects. So choose first:
@@ -726,6 +723,9 @@ if it holds objects. So choose first:
   Redeploy with `state_bucket_name` set to that bucket.
 - **Remove everything:** delete every object version in the bucket (it is versioned, so deleting
   the current objects is not enough), then `terraform destroy`.
+
+**In a VPC**, with either tool, Lambda removes the function's network interfaces some minutes after
+the function is deleted; until then the subnets and security groups it used can't be deleted.
 
 ## Salesforce API and event usage
 
@@ -1047,10 +1047,10 @@ with a `level` and a `msg`.
 | `invalid_grant` from Salesforce | JWT Bearer setup: user not pre-authorized for the connected app, certificate doesn't match the private key, wrong `username` or `client_id`, or a sandbox without `SalesforceLoginUrl=https://test.salesforce.com` |
 | `AccessDeniedException` reading a secret | Wrong ARN, the secret is in another region, or it uses a customer managed KMS key that wasn't passed as `SecretsKmsKeyArn` |
 | `AccessDenied` from S3 | With an existing bucket: its policy or default KMS encryption blocks the function. Allow the function's role, or use a bucket created by the stack |
-| In a VPC: `Task timed out after 50 seconds` before any log line, or connection errors reaching Salesforce, `api.pubsub.salesforce.com` or Monte Carlo | The subnets have no outbound route or the security group blocks it. Check the subnets' route table (`0.0.0.0/0` to a NAT gateway), the security group's outbound rules (TCP 443 and 7443) and, with VPC endpoints, that Secrets Manager and S3 are reachable. See [Run it in a VPC](#run-it-in-a-vpc) |
+| In a VPC: connection errors or timeouts reaching Secrets Manager or S3 (such as `EndpointConnectionError` or `ConnectTimeoutError`), Salesforce, `api.pubsub.salesforce.com` or Monte Carlo, or `Task timed out after 50 seconds` | The subnets have no outbound route or the security group blocks it. Check the subnets' route table (`0.0.0.0/0` to a NAT gateway), the security group's outbound rules (TCP 443 and 7443) and, with VPC endpoints, that Secrets Manager and S3 are reachable. See [Run it in a VPC](#run-it-in-a-vpc) |
 | `401` or `403` from Monte Carlo | The ingestion key in the Monte Carlo secret is wrong, revoked or doesn't have the Ingestion scope. A 403 with `Resource not authorized for this integration key` means the key is limited to resources that don't include the ETL container's UUID: use a key that isn't limited to resources, or one that includes that UUID |
 | Runs are sent (`runs_pushed` above 0, no `push_failed`) but none appear in Monte Carlo | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` is not the UUID of the connection's ETL container, often because the UUID on the integration's page was used. Monte Carlo accepts the pushes and ignores the runs, so the collector reports no error. Get the right UUID ([Find the ETL container UUID](#find-the-etl-container-uuid)) and deploy again with it. Runs sent with the wrong UUID are not recovered. Also check that the jobs are listed in Monte Carlo under that container: runs for jobs it doesn't list are ignored too, and with ETL job collection on several connections of one org, only the configured container's jobs get runs |
-| Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does) |
+| Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does). In a VPC, see [Run it in a VPC](#run-it-in-a-vpc) |
 | Errors alarm | The function failed in every 5-minute period for 15 minutes. The log line before the error says what failed. Nothing is lost while it fails: each run retries from the saved position |
 | Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Runs Monte Carlo names one by one for their values are skipped instead and don't stall pushing, unless `Monte Carlo named invalid runs, but too many were skipped recently; retrying them instead` is logged: the limit on skips was reached, so send those lines to Monte Carlo support too (see [Runs Monte Carlo rejects](#runs-monte-carlo-rejects)). Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
 | `Monte Carlo rejected a run as invalid; skipped it` error; `runs.skipped_invalid` in the invocation summary | Monte Carlo refused that run's values, so the collector skipped it: it never appears in Monte Carlo. `rejected_fields` says which field Monte Carlo refused and why. Send the line to Monte Carlo support; runs after it are not affected |
