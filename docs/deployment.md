@@ -518,7 +518,8 @@ reference, and keep these the same:
   the same state and push runs twice or lose positions.
 - **Timeout below the schedule:** 50 seconds, with the schedule every minute, so one run ends
   before the next starts. 512 MB of memory, Python 3.12, handler `app.handler.handler`, the
-  architecture of the zip.
+  architecture of the zip (for a container image, see
+  [Deploy the function from it](#deploy-the-function-from-it)).
 - **The schedule:** an EventBridge Scheduler schedule, `rate(1 minute)`, input `{}`, no retries and
   at most 60 seconds' event age; and on the function's asynchronous invocation, also 0 retries and
   60 seconds' maximum event age. Retries would only pile up runs that the next minute repeats.
@@ -747,8 +748,8 @@ the contents are the same but the bytes are not. To compare contents rather than
 If your account can only run container images built from your own base images, build the collector
 as a container image and deploy the Lambda function from it (package type `Image`) instead of from
 the zip. The function still runs on Lambda, with the same settings; only the way its code is
-delivered changes. The image needs release files that 0.3.1 and earlier don't have
-(`deploy/container/`), so build from a release that contains that folder.
+delivered changes. The image needs files that releases 0.3.1 and earlier don't have
+(`deploy/container/`), so build from a release after 0.3.1.
 
 Steps: build the image from your base image, check it locally, push it to Amazon ECR, deploy the
 function from its digest, and repeat for each upgrade.
@@ -969,7 +970,8 @@ What to remove from your copy:
   `PackageS3Bucket`, `PackageS3Key` and `PackageVersion` parameters and their entries in the
   parameter groups; the `DefaultPackageKey` condition. Keep `Architecture`.
 - **Terraform** (`deploy/terraform`): `runtime`, `handler`, `filename` and `source_code_hash` on
-  `aws_lambda_function.this`, and its `lifecycle` precondition on the zip's checksum; `package.tf`
+  `aws_lambda_function.this`, and its `lifecycle` precondition on the zip's checksum (keep the one
+  on `subnet_ids` and `security_group_ids`); `package.tf`
   and `fetch_package.sh`; the `package_version`, `package_sha256`, `package_url` and
   `package_path` variables; the `hashicorp/external` provider in `versions.tf`. Keep
   `architecture`. Declare an `image_uri` variable (or set the URI directly), and drop the
@@ -979,7 +981,10 @@ What to remove from your copy:
 Everything else stays as in the template of the same version: 512 MB, 50 s timeout, reserved
 concurrency 1, the log group and `Text` log format, the environment variables, the asynchronous
 invoke configuration and the schedule with no retries, both IAM roles, the state bucket, the metric
-filter and the alarms (see [What gets created](#what-gets-created)). The deployer needs no
+filter and the alarms (see [What gets created](#what-gets-created)). That includes the optional VPC
+settings: `SubnetIds` and `SecurityGroupIds` / `subnet_ids` and `security_group_ids`, the
+function's `VpcConfig` / `vpc_config` and the role's network interface statements work the same for
+an image (see [Run it in a VPC](#run-it-in-a-vpc)). The deployer needs no
 `s3:GetObject` on a zip. Lambda can't change an existing function from zip to image: to move,
 create the image function under a new name (or remove the old one first) with the same state
 bucket (`StateBucketName` / `state_bucket_name`), and never run both at once. A new image function
