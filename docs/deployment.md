@@ -769,20 +769,23 @@ there is no default):
 | Your base image | Build target | What the Dockerfile adds |
 |---|---|---|
 | An AWS Lambda Python 3.12 base image (`public.ecr.aws/lambda/python:3.12`), or an image built from one | `lambda` (the default) | The files of the release zip, with the same content, in `/var/task`, and the command `app.handler.handler` |
-| Any other Linux image with Python 3.12 | `generic` | The same files, plus the AWS Lambda runtime interface client (`awslambdaric`) and `boto3`, pinned with hashes in `deploy/container/runtime-client.lock`; entrypoint `/opt/sfdc-run-events/bin/python3.12 -m awslambdaric` (a link to your base image's `python3.12`), command `app.handler.handler` |
+| Any other Linux image with Python 3.12 | `generic` | The same files, plus the AWS Lambda runtime interface client (`awslambdaric`) and `boto3`, pinned with hashes in `deploy/container/runtime-client.lock`; entrypoint `/opt/sfdc-run-events/python/bin/python3.12 -m awslambdaric` (see below), command `app.handler.handler` |
 
 The `generic` target carries its own `boto3` because the zip relies on the one in Lambda's
 runtime. It is the version the tests run with, which can be newer than the Lambda runtime's.
 
 A base image for the `generic` target needs Linux with glibc 2.34 or later (not Alpine or another
-musl-based image) and Python 3.12 as `python3.12` on the `PATH` set in the image; the build links
-the entrypoint to it by its full path, so the function doesn't depend on the `PATH` Lambda sets. It
-needs no CA certificates: the collector and `boto3` use the certificate bundles of the packages in
-the image. Any `USER` works: the build installs as root, the final image keeps your base image's
-user, and Lambda runs it as its own non-root user on a read-only file system (everything the
-Dockerfile adds is readable by all users). Both targets end by importing the collector on the final
-image, so a base image that can't run it fails the build (for example `ImportError: cannot import
-name 'cygrpc'` on Alpine).
+musl-based image) and Python 3.12 as `python3.12` on the `PATH` set in the image, at
+`<installation>/bin/python3.12` (a virtual environment, or a shim such as pyenv's, is fine). Lambda
+sets its own `PATH`, so the build links `/opt/sfdc-run-events/python` to that installation or
+virtual environment and starts Python by its full path: it is the same Python, with the same virtual
+environment, as `python3.12` in your image, and the build fails if it isn't. It needs no CA
+certificates: the collector and `boto3` use the certificate bundles of the packages in the image.
+Any `USER` works: the build installs as root, the final image keeps your base image's user, and
+Lambda runs it as its own non-root user on a read-only file system (everything the Dockerfile adds
+is readable by all users). Both targets end by importing the collector on the final image, so a base
+image that can't run it fails the build (for example `ImportError: cannot import name 'cygrpc'` on
+Alpine).
 
 The packages are installed in `BUILD_IMAGE`, by default the same image as `BASE_IMAGE`. It needs
 Python 3.12 with `pip` and `venv`; if your base image has no `pip`, pass another of your images as
@@ -895,7 +898,7 @@ These run locally and make no AWS calls.
   docker cp "$cid:/usr/local/bin/aws-lambda-rie" rie/ && docker rm "$cid"
   docker run --rm -d --name sfdc-test --platform linux/arm64 -p 9000:8080 "${vars[@]}" \
     -v "$PWD/rie:/aws-lambda:ro" --entrypoint /aws-lambda/aws-lambda-rie \
-    sfdc-run-events:<version>-arm64 /opt/sfdc-run-events/bin/python3.12 -m awslambdaric \
+    sfdc-run-events:<version>-arm64 /opt/sfdc-run-events/python/bin/python3.12 -m awslambdaric \
     app.handler.handler
 
   # Then, for either:

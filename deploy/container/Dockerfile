@@ -70,19 +70,24 @@ RUN --mount=type=secret,id=pipconf,target=/etc/pip.conf \
       --target /out -r runtime-client.lock; \
     /tools/bin/python tidy.py /out
 
-# The generic image starts Python by an absolute path, found here on the base image's own PATH, so
-# starting the function doesn't depend on the PATH Lambda sets. /tmp: writable whatever the USER.
+# The generic image starts Python by an absolute path, so starting the function doesn't depend on
+# the PATH Lambda sets: /opt/sfdc-run-events/python links to the installation or virtual environment
+# of the python3.12 on the base image's own PATH (deploy/container/python_link.py).
 FROM ${BASE_IMAGE} AS python-path
-RUN ["python3.12", "-c", "import os, shutil; os.mkdir('/tmp/bin'); os.symlink(shutil.which('python3.12'), '/tmp/bin/python3.12')"]
+RUN --mount=type=bind,source=deploy/container/python_link.py,target=/tmp/python_link.py \
+    ["python3.12", "-B", "/tmp/python_link.py", "create"]
 
 FROM ${BASE_IMAGE} AS generic
 WORKDIR /var/task
 ENV PYTHONPATH=/var/task
-COPY --from=python-path /tmp/bin/ /opt/sfdc-run-events/bin/
+COPY --from=python-path /tmp/sfdc-run-events-python/ /opt/sfdc-run-events/
 COPY --from=build-generic /out/ /var/task/
-# Fails the build unless this base image can run the collector. -B: writes no __pycache__.
-RUN ["/opt/sfdc-run-events/bin/python3.12", "-B", "-c", "import sys; assert sys.version_info[:2] == (3, 12), sys.version; import awslambdaric.bootstrap, pubsub_api_pb2_grpc, cryptography.hazmat.bindings._rust, app.handler"]
-ENTRYPOINT ["/opt/sfdc-run-events/bin/python3.12", "-m", "awslambdaric"]
+# Fails the build unless the link is the same Python as python3.12 on the PATH, and unless this
+# base image can run the collector. -B: writes no __pycache__.
+RUN --mount=type=bind,source=deploy/container/python_link.py,target=/tmp/python_link.py \
+    ["/opt/sfdc-run-events/python/bin/python3.12", "-B", "/tmp/python_link.py", "check"]
+RUN ["/opt/sfdc-run-events/python/bin/python3.12", "-B", "-c", "import sys; assert sys.version_info[:2] == (3, 12), sys.version; import awslambdaric.bootstrap, pubsub_api_pb2_grpc, cryptography.hazmat.bindings._rust, app.handler"]
+ENTRYPOINT ["/opt/sfdc-run-events/python/bin/python3.12", "-m", "awslambdaric"]
 CMD ["app.handler.handler"]
 
 FROM ${BASE_IMAGE} AS lambda

@@ -242,6 +242,8 @@ jobs:
           docker cp "$cid:/var/task/." generic-offline/
           docker rm "$cid" >/dev/null
           diff -r generic generic-offline
-          for image in image:generic image:generic-offline; do
-            docker image inspect "$image" --format '{{json .Config.Entrypoint}}'
-          done | uniq | awk 'END { if (NR != 1) { print "::error::The entrypoints differ"; exit 1 } }'
+          online="$(docker image inspect image:generic --format '{{json .Config.Entrypoint}}')"
+          offline="$(docker image inspect image:generic-offline --format '{{json .Config.Entrypoint}}')"
+          if [ -z "$online" ] || [ "$online" != "$offline" ]; then
+            echo "::error::The entrypoints differ: $online / $offline"; exit 1
+          fi
