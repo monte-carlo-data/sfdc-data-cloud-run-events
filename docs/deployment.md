@@ -320,7 +320,7 @@ has the template (`sfdc-run-events.yaml`) and one zip per architecture. CloudFor
 deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy the zip there first.
 
 ```bash
-VERSION=0.3.1
+VERSION=0.4.0
 ARCH=arm64            # or x86_64
 BUCKET=<a bucket of yours in the target region>
 BASE=https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v$VERSION
@@ -378,11 +378,11 @@ provider "aws" {
 }
 
 module "sfdc_run_events" {
-  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.3.1"
+  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.4.0"
 
-  package_version = "0.3.1"
+  package_version = "0.4.0"
   architecture    = "arm64"
-  package_sha256  = "<contents of sfdc-run-events-0.3.1-arm64.zip.sha256, first field>"
+  package_sha256  = "<contents of sfdc-run-events-0.4.0-arm64.zip.sha256, first field>"
 
   salesforce_secret_arn          = "<salesforce secret ARN>"
   monte_carlo_secret_arn         = "<monte carlo secret ARN>"
@@ -407,7 +407,7 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
 `package_sha256`, the module checks the file against it.
 
 ```hcl
-  package_path   = "${path.root}/sfdc-run-events-0.3.1-arm64.zip"
+  package_path   = "${path.root}/sfdc-run-events-0.4.0-arm64.zip"
   package_sha256 = "<expected SHA-256>"
 ```
 
@@ -421,8 +421,8 @@ checksum check still applies.
 
 ## Run it in a VPC
 
-The VPC option is in the template and the module of the releases after 0.3.1. The template and the
-module of 0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
+The VPC option is in the template and the module of 0.4.0 and later. The template and the module of
+0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
 
 If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
 security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
@@ -639,6 +639,10 @@ the push-stalled alarm can clear before the stalled runs are pushed (they are st
 other way, a stall recorded by an earlier version clears only when a push is accepted, Salesforce no
 longer keeps the saved position, or that event type is no longer collected.
 
+The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
+rolling back to them takes it out of the VPC, and its network interfaces can be left behind: see
+[Leaving the VPC or removing the deployment](#run-it-in-a-vpc).
+
 ## Pause and resume
 
 Pausing stops the schedule; nothing runs and nothing is read from Salesforce.
@@ -669,11 +673,11 @@ Every release zip has a `.sha256` file next to it, and a build provenance attest
 GitHub Actions.
 
 ```bash
-sha256sum -c sfdc-run-events-0.3.1-arm64.zip.sha256        # Linux
-shasum -a 256 -c sfdc-run-events-0.3.1-arm64.zip.sha256    # macOS
+sha256sum -c sfdc-run-events-0.4.0-arm64.zip.sha256        # Linux
+shasum -a 256 -c sfdc-run-events-0.4.0-arm64.zip.sha256    # macOS
 
 # Proves the zip was built by this repository's release workflow:
-gh attestation verify sfdc-run-events-0.3.1-arm64.zip \
+gh attestation verify sfdc-run-events-0.4.0-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
 ```
@@ -691,11 +695,11 @@ those hosts, download both files on a machine that can reach them and verify off
 
 ```bash
 # On a connected machine: writes sha256:<digest of the zip>.jsonl, and the trust root
-gh attestation download sfdc-run-events-0.3.1-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
+gh attestation download sfdc-run-events-0.4.0-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
 gh attestation trusted-root > trusted_root.jsonl
 
 # On the offline machine, with the zip and both files
-gh attestation verify sfdc-run-events-0.3.1-arm64.zip \
+gh attestation verify sfdc-run-events-0.4.0-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml \
   --bundle "sha256:<digest of the zip>.jsonl" --custom-trusted-root trusted_root.jsonl
@@ -706,7 +710,7 @@ SHA-256 in base64:
 
 ```bash
 aws lambda get-function-configuration --function-name mc-sfdc-run-events --query CodeSha256 --output text
-openssl dgst -sha256 -binary sfdc-run-events-0.3.1-arm64.zip | base64
+openssl dgst -sha256 -binary sfdc-run-events-0.4.0-arm64.zip | base64
 ```
 
 For a function deployed from a [container image](#build-a-container-image), Lambda reports the
@@ -724,9 +728,9 @@ what runs in your account. You need Python 3.12, `git` and access to PyPI.
 ```bash
 git clone https://github.com/monte-carlo-data/sfdc-data-cloud-run-events.git
 cd sfdc-data-cloud-run-events
-git checkout v0.3.1
+git checkout v0.4.0
 scripts/build.sh            # or: scripts/build.sh arm64
-ls dist/                    # sfdc-run-events-0.3.1-arm64.zip, ...-x86_64.zip and their .sha256 files
+ls dist/                    # sfdc-run-events-0.4.0-arm64.zip, ...-x86_64.zip and their .sha256 files
 ```
 
 Deploy it like a release zip: copy it to your bucket for CloudFormation, or set `package_path` for
@@ -756,7 +760,7 @@ If your account can only run container images built from your own base images, b
 as a container image and deploy the Lambda function from it (package type `Image`) instead of from
 the zip. The function still runs on Lambda, with the same settings; only the way its code is
 delivered changes. The image needs files that releases 0.3.1 and earlier don't have
-(`deploy/container/`), so build from a release after 0.3.1.
+(`deploy/container/`), so build from 0.4.0 or later.
 
 Steps: build the image from your base image, check it locally, push it to Amazon ECR, deploy the
 function from its digest, and repeat for each upgrade.
@@ -1426,8 +1430,8 @@ with a `level` and a `msg`.
 | `TokenCheckIntervalSeconds` | `token_check_interval_seconds` | `300` | At most one check per this long, plus 30 seconds, after the last check, login or list refresh, whatever the events do: about every 6 minutes with the default; `0` never checks it |
 | `StateBucketName` | `state_bucket_name` | create one | Existing bucket for state |
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
-| `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). Releases after 0.3.1 |
-| `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. Releases after 0.3.1 |
+| `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). 0.4.0 and later |
+| `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. 0.4.0 and later |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |
 | `LogRetentionDays` | `log_retention_days` | `30` | Log retention |
 | `PushStalledAlarmSeconds` | `push_stalled_alarm_seconds` | `1800` | How long runs may wait to reach Monte Carlo before the push-stalled alarm fires (minimum 300) |
