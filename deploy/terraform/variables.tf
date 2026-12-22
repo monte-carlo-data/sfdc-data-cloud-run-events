@@ -186,6 +186,32 @@ variable "state_prefix" {
   }
 }
 
+# Network
+
+variable "subnet_ids" {
+  description = "Ids of the subnets to run the function in, to place it in a VPC. The subnets need outbound internet access through a NAT gateway or similar; see \"Run it in a VPC\" in docs/deployment.md. Leave empty to run the function outside any VPC. Set together with security_group_ids."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = length(var.subnet_ids) <= 16 && alltrue([for id in var.subnet_ids : can(regex("^subnet-[0-9a-f]+$", id))])
+    error_message = "subnet_ids must be at most 16 subnet ids (subnet-...)."
+  }
+}
+
+variable "security_group_ids" {
+  description = "Ids of the security groups for the function, when subnet_ids is set. They need no inbound rules; outbound they must allow HTTPS (443) and port 7443. Leave empty when subnet_ids is empty."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = length(var.security_group_ids) <= 5 && alltrue([for id in var.security_group_ids : can(regex("^sg-[0-9a-f]+$", id))])
+    error_message = "security_group_ids must be at most 5 security group ids (sg-...)."
+  }
+}
+
 # Logs and alarms
 
 variable "create_log_group" {

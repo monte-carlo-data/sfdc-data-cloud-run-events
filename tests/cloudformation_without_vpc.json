@@ -1,0 +1,394 @@
+{
+  "ErrorsAlarm": {
+    "Properties": {
+      "AlarmDescription": "The Monte Carlo run-events collector failed in each of the last 3 five-minute periods. Check its logs in /montecarlo/sfdc-run-events.",
+      "AlarmName": "mc-sfdc-run-events-errors",
+      "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+      "DatapointsToAlarm": 3,
+      "Dimensions": [
+        {
+          "Name": "FunctionName",
+          "Value": {
+            "Ref": "Function"
+          }
+        }
+      ],
+      "EvaluationPeriods": 3,
+      "MetricName": "Errors",
+      "Namespace": "AWS/Lambda",
+      "Period": 300,
+      "Statistic": "Sum",
+      "Threshold": 1,
+      "TreatMissingData": "notBreaching"
+    },
+    "Type": "AWS::CloudWatch::Alarm"
+  },
+  "Function": {
+    "Properties": {
+      "Architectures": [
+        "arm64"
+      ],
+      "Code": {
+        "S3Bucket": null,
+        "S3Key": "sfdc-run-events-0.3.1-arm64.zip"
+      },
+      "Description": "Monte Carlo Salesforce Data Cloud run-events collector",
+      "Environment": {
+        "Variables": {
+          "EVENT_TYPES": "data_stream,data_graph,search_index",
+          "JOB_REFRESH_SECONDS": 900,
+          "MC_ETL_CONTAINER_UUID": null,
+          "MC_INGEST_ENDPOINT": "https://integrations.getmontecarlo.com",
+          "MC_SECRET_ARN": null,
+          "SFDC_JWT_AUDIENCE": "https://login.salesforce.com",
+          "SFDC_SECRET_ARN": null,
+          "STATE_S3_URI": {
+            "Fn::Sub": [
+              "s3://${Bucket}/${StatePrefix}",
+              {
+                "Bucket": {
+                  "Ref": "StateBucket"
+                }
+              }
+            ]
+          },
+          "TOKEN_CHECK_AFTER_SILENCE_SECONDS": 120,
+          "TOKEN_CHECK_INTERVAL_SECONDS": 300
+        }
+      },
+      "FunctionName": "mc-sfdc-run-events",
+      "Handler": "app.handler.handler",
+      "LoggingConfig": {
+        "LogFormat": "Text",
+        "LogGroup": {
+          "Ref": "LogGroup"
+        }
+      },
+      "MemorySize": 512,
+      "ReservedConcurrentExecutions": 1,
+      "Role": {
+        "Fn::GetAtt": [
+          "FunctionRole",
+          "Arn"
+        ]
+      },
+      "Runtime": "python3.12",
+      "Timeout": 50
+    },
+    "Type": "AWS::Lambda::Function"
+  },
+  "FunctionEventInvokeConfig": {
+    "Properties": {
+      "FunctionName": {
+        "Ref": "Function"
+      },
+      "MaximumEventAgeInSeconds": 60,
+      "MaximumRetryAttempts": 0,
+      "Qualifier": "$LATEST"
+    },
+    "Type": "AWS::Lambda::EventInvokeConfig"
+  },
+  "FunctionRole": {
+    "Properties": {
+      "AssumeRolePolicyDocument": {
+        "Statement": [
+          {
+            "Action": "sts:AssumeRole",
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "lambda.amazonaws.com"
+            }
+          }
+        ],
+        "Version": "2012-10-17"
+      },
+      "Description": "Monte Carlo Salesforce Data Cloud run-events collector",
+      "Policies": [
+        {
+          "PolicyDocument": {
+            "Statement": [
+              {
+                "Action": "secretsmanager:GetSecretValue",
+                "Effect": "Allow",
+                "Resource": [
+                  null,
+                  null
+                ],
+                "Sid": "ReadSecrets"
+              },
+              {
+                "Action": [
+                  "s3:GetObject",
+                  "s3:PutObject"
+                ],
+                "Effect": "Allow",
+                "Resource": {
+                  "Fn::Sub": [
+                    "arn:${AWS::Partition}:s3:::${Bucket}/${StatePrefix}*",
+                    {
+                      "Bucket": {
+                        "Ref": "StateBucket"
+                      }
+                    }
+                  ]
+                },
+                "Sid": "ReadWriteState"
+              },
+              {
+                "Action": "s3:ListBucket",
+                "Effect": "Allow",
+                "Resource": {
+                  "Fn::Sub": [
+                    "arn:${AWS::Partition}:s3:::${Bucket}",
+                    {
+                      "Bucket": {
+                        "Ref": "StateBucket"
+                      }
+                    }
+                  ]
+                },
+                "Sid": "ListState"
+              },
+              {
+                "Action": [
+                  "logs:CreateLogStream",
+                  "logs:PutLogEvents"
+                ],
+                "Effect": "Allow",
+                "Resource": "arn:aws:logs:us-east-1:111122223333:log-group:/montecarlo/sfdc-run-events:*",
+                "Sid": "WriteLogs"
+              }
+            ],
+            "Version": "2012-10-17"
+          },
+          "PolicyName": "sfdc-run-events"
+        }
+      ]
+    },
+    "Type": "AWS::IAM::Role"
+  },
+  "LogGroup": {
+    "Condition": "CreateLogGroupCond",
+    "DeletionPolicy": "Delete",
+    "Properties": {
+      "LogGroupName": "/montecarlo/sfdc-run-events",
+      "RetentionInDays": 30
+    },
+    "Type": "AWS::Logs::LogGroup",
+    "UpdateReplacePolicy": "Delete"
+  },
+  "PushStalledAlarm": {
+    "DependsOn": "PushStalledMetricFilter",
+    "Properties": {
+      "AlarmDescription": "Runs have been waiting to reach Monte Carlo for longer than the threshold because pushes keep failing. Nothing is lost while this lasts, but nothing new reaches Monte Carlo. Look for push errors in /montecarlo/sfdc-run-events.",
+      "AlarmName": "mc-sfdc-run-events-push-stalled",
+      "ComparisonOperator": "GreaterThanThreshold",
+      "DatapointsToAlarm": 2,
+      "EvaluationPeriods": 2,
+      "MetricName": "mc-sfdc-run-events-OldestUnpushedAgeSeconds",
+      "Namespace": "MonteCarlo/SfdcRunEvents",
+      "Period": 300,
+      "Statistic": "Maximum",
+      "Threshold": 1800,
+      "TreatMissingData": "notBreaching"
+    },
+    "Type": "AWS::CloudWatch::Alarm"
+  },
+  "PushStalledMetricFilter": {
+    "Properties": {
+      "FilterName": "mc-sfdc-run-events-oldest-unpushed-age",
+      "FilterPattern": "{ ($.msg = \"invocation summary\") && ($.extra.lambda_function = \"mc-sfdc-run-events\") && ($.extra.summary.push_failures >= 1) && ($.extra.summary.oldest_unpushed_age_s > 0) }",
+      "LogGroupName": {
+        "Ref": "LogGroup"
+      },
+      "MetricTransformations": [
+        {
+          "MetricName": "mc-sfdc-run-events-OldestUnpushedAgeSeconds",
+          "MetricNamespace": "MonteCarlo/SfdcRunEvents",
+          "MetricValue": "$.extra.summary.oldest_unpushed_age_s",
+          "Unit": "Seconds"
+        }
+      ]
+    },
+    "Type": "AWS::Logs::MetricFilter"
+  },
+  "Schedule": {
+    "Properties": {
+      "Description": "Starts the Monte Carlo run-events collector every minute",
+      "FlexibleTimeWindow": {
+        "Mode": "OFF"
+      },
+      "Name": "mc-sfdc-run-events",
+      "ScheduleExpression": "rate(1 minute)",
+      "State": "ENABLED",
+      "Target": {
+        "Arn": {
+          "Fn::GetAtt": [
+            "Function",
+            "Arn"
+          ]
+        },
+        "Input": "{}",
+        "RetryPolicy": {
+          "MaximumEventAgeInSeconds": 60,
+          "MaximumRetryAttempts": 0
+        },
+        "RoleArn": {
+          "Fn::GetAtt": [
+            "ScheduleRole",
+            "Arn"
+          ]
+        }
+      }
+    },
+    "Type": "AWS::Scheduler::Schedule"
+  },
+  "ScheduleRole": {
+    "Properties": {
+      "AssumeRolePolicyDocument": {
+        "Statement": [
+          {
+            "Action": "sts:AssumeRole",
+            "Condition": {
+              "StringEquals": {
+                "aws:SourceAccount": "111122223333"
+              }
+            },
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "scheduler.amazonaws.com"
+            }
+          }
+        ],
+        "Version": "2012-10-17"
+      },
+      "Description": "Lets EventBridge Scheduler start the Monte Carlo run-events collector",
+      "Policies": [
+        {
+          "PolicyDocument": {
+            "Statement": [
+              {
+                "Action": "lambda:InvokeFunction",
+                "Effect": "Allow",
+                "Resource": {
+                  "Fn::GetAtt": [
+                    "Function",
+                    "Arn"
+                  ]
+                }
+              }
+            ],
+            "Version": "2012-10-17"
+          },
+          "PolicyName": "invoke-function"
+        }
+      ]
+    },
+    "Type": "AWS::IAM::Role"
+  },
+  "StateBucket": {
+    "Condition": "CreateStateBucket",
+    "DeletionPolicy": "Retain",
+    "Properties": {
+      "BucketEncryption": {
+        "ServerSideEncryptionConfiguration": [
+          {
+            "ServerSideEncryptionByDefault": {
+              "SSEAlgorithm": "AES256"
+            }
+          }
+        ]
+      },
+      "LifecycleConfiguration": {
+        "Rules": [
+          {
+            "AbortIncompleteMultipartUpload": {
+              "DaysAfterInitiation": 1
+            },
+            "Id": "expire-old-versions",
+            "NoncurrentVersionExpiration": {
+              "NoncurrentDays": 7
+            },
+            "Status": "Enabled"
+          }
+        ]
+      },
+      "OwnershipControls": {
+        "Rules": [
+          {
+            "ObjectOwnership": "BucketOwnerEnforced"
+          }
+        ]
+      },
+      "PublicAccessBlockConfiguration": {
+        "BlockPublicAcls": true,
+        "BlockPublicPolicy": true,
+        "IgnorePublicAcls": true,
+        "RestrictPublicBuckets": true
+      },
+      "VersioningConfiguration": {
+        "Status": "Enabled"
+      }
+    },
+    "Type": "AWS::S3::Bucket",
+    "UpdateReplacePolicy": "Retain"
+  },
+  "StateBucketPolicy": {
+    "Condition": "CreateStateBucket",
+    "Properties": {
+      "Bucket": {
+        "Ref": "StateBucket"
+      },
+      "PolicyDocument": {
+        "Statement": [
+          {
+            "Action": "s3:*",
+            "Condition": {
+              "Bool": {
+                "aws:SecureTransport": "false"
+              }
+            },
+            "Effect": "Deny",
+            "Principal": "*",
+            "Resource": [
+              {
+                "Fn::GetAtt": [
+                  "StateBucket",
+                  "Arn"
+                ]
+              },
+              "${StateBucket.Arn}/*"
+            ],
+            "Sid": "DenyInsecureTransport"
+          }
+        ],
+        "Version": "2012-10-17"
+      }
+    },
+    "Type": "AWS::S3::BucketPolicy"
+  },
+  "ThrottlesAlarm": {
+    "Properties": {
+      "AlarmDescription": "Invocations of the Monte Carlo run-events collector were throttled in each of the last 3 five-minute periods, so runs may be delayed.",
+      "AlarmName": "mc-sfdc-run-events-throttles",
+      "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+      "DatapointsToAlarm": 3,
+      "Dimensions": [
+        {
+          "Name": "FunctionName",
+          "Value": {
+            "Ref": "Function"
+          }
+        }
+      ],
+      "EvaluationPeriods": 3,
+      "MetricName": "Throttles",
+      "Namespace": "AWS/Lambda",
+      "Period": 300,
+      "Statistic": "Sum",
+      "Threshold": 1,
+      "TreatMissingData": "notBreaching"
+    },
+    "Type": "AWS::CloudWatch::Alarm"
+  }
+}
