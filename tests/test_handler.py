@@ -2080,9 +2080,11 @@ def test_a_quiet_channel_read_recently_logs_an_expired_position_as_a_warning_not
     w.invoke()  # the event proves the position; read to the end
     w.invoke()  # quiet: nothing after the saved position
     w.org.rejected_replay_ids.add(rid_bytes(last))  # Salesforce no longer keeps the saved position
+    w.org.events[DS_TOPIC].clear()  # nor the event at it: it aged out
     w.org.publish("data_stream", ds_event(2))  # retained, published after the last read
     with caplog.at_level(logging.INFO):
         summary = w.invoke()
+    assert not _reread_lines(caplog)  # EARLIEST delivered only the new event
     lines = _replay_lines(caplog)
     assert [r.levelno for r in lines] == [logging.WARNING]
     assert "no events were missed" in lines[0].getMessage() and "gap" not in lines[0].getMessage()
@@ -2157,6 +2159,83 @@ def test_a_malformed_read_time_map_is_ignored(caplog):
     with caplog.at_level(logging.INFO):
         w.invoke()
     assert [r.levelno for r in _replay_lines(caplog)] == [logging.ERROR] * 3
+
+
+def _reread_lines(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("re-read events already collected")]
+
+
+def _quiet_channel_with_retained_history(w: World, n: int = 3) -> int:
+    """Read ``n`` events to the end; return the last replay id. Salesforce still keeps all of them."""
+    seed(w)
+    last = 0
+    for i in range(1, n + 1):
+        last = w.org.publish("data_stream", ds_event(i))
+    w.invoke()
+    w.invoke()  # quiet
+    return last
+
+
+def test_a_rejection_while_older_events_are_still_kept_counts_the_re_read(caplog):
+    """Not an age-out: EARLIEST delivers events already collected again. They are counted and logged."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=3)
+    pushed_before = len(w.pusher.runs)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.publish("data_stream", ds_event(4))  # new: published after the last read
+    with caplog.at_level(logging.INFO):
+        summary = w.invoke()
+    counters = _summary_counters(caplog)
+    assert counters["replay"] == {"expired_after_quiet": 1, "reread_events": 3}
+    lines = _reread_lines(caplog)
+    assert [r.levelno for r in lines] == [logging.WARNING]
+    assert lines[0].topic == DS_TOPIC and lines[0].reread_events == 3 and lines[0].complete is True
+    assert "delivery allocation" in lines[0].getMessage()
+    # Unchanged behaviour: still from EARLIEST, the old runs are sent again, the new one is collected.
+    assert [p for t, _, p in w.org.subscribes if t == DS_TOPIC][-2:] == [2, 1]
+    assert summary["status"] == "ok"
+    assert len(w.pusher.runs) - pushed_before == 4
+    assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 4000}"
+
+
+def test_the_re_read_is_counted_only_on_the_invocation_that_was_rejected(caplog):
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=2)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.publish("data_stream", ds_event(3))  # the re-read ends at a new position
+    w.invoke()
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()  # reads on from the new position
+    assert not _reread_lines(caplog) and not _summary_counters(caplog)["replay"]
+
+
+def test_a_possible_gap_is_not_reported_as_a_re_read(caplog):
+    """No read time: the collector cannot tell old events from new ones, so it counts nothing."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    counters = _summary_counters(caplog)
+    assert counters["errors"]["replay_id_invalid"] == 3 and not counters["replay"]
+    assert not _reread_lines(caplog)
+
+
+def test_a_re_read_stopped_by_the_read_budget_says_it_continues(caplog):
+    w = World(jobs=JOBS, read_budget_seconds=1.0)
+    last = _quiet_channel_with_retained_history(w, n=150)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.batch_gap[DS_TOPIC] = 3.0  # the second batch comes after the budget
+    w.cfg.quiet_seconds = 5.0  # and the pause before it is not taken for the channel's end
+    with caplog.at_level(logging.INFO):
+        summary = w.invoke()
+    assert summary["read"] == "budget"
+    lines = _reread_lines(caplog)
+    assert len(lines) == 1 and lines[0].reread_events == 100 and lines[0].complete is False
+    assert "continues" in lines[0].getMessage()
+    assert _summary_counters(caplog)["replay"]["reread_events"] == 100
 
 
 def _read_at(world: World, channel: str) -> float | None:

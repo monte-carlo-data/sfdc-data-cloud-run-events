@@ -737,6 +737,7 @@ class _Invocation:
             self.counters.inc("keepalives", channel_type)
             return
         self.counters.inc("events", channel_type)
+        self._count_reread(topic, created)
         # Pub/Sub delivers nothing with a token Salesforce no longer honours: an event proves it.
         self.sfdc.mark_alive()
         anchor = self.anchors.get(topic)
@@ -747,6 +748,41 @@ class _Invocation:
             if created is not None:
                 del self.anchors[topic]  # events arrive in publish order: the rest are newer
         self._handle(channel_type, event, replay_id=replay_id)
+
+    def _count_reread(self, topic: str, created_ms: int | None) -> None:
+        """Count an event read again after a rejected replay id of a channel read to its end recently.
+
+        Such a channel's events created at or before its read time were read before. When the position
+        expired with its event (no event for longer than Salesforce keeps them), so did every older
+        event, and EARLIEST delivers only new ones; a rejection while older events are still kept makes
+        Salesforce deliver them all again. The count shows that cost; nothing else changes.
+        """
+        reader = self.readers_by_topic.get(topic)
+        if reader is None or not reader.quiet_expiry or reader.read_at is None or created_ms is None:
+            return
+        if created_ms / 1000 <= reader.read_at:
+            self.counters.inc("replay", "reread_events")
+            self.reread[topic] = self.reread.get(topic, 0) + 1
+        else:
+            self.reread_done.add(topic)  # events arrive in publish order: the rest are new
+
+    def _log_rereads(self) -> None:
+        for r in self.readers:
+            count = self.reread.get(r.topic)
+            if not count:
+                continue
+            complete = r.topic in self.reread_done or r.caught_up
+            log.warning(
+                "re-read events already collected after a rejected saved position; they count against the "
+                "org's event delivery allocation"
+                + ("" if complete else ", and the re-read continues in the next invocations"),
+                extra={
+                    "topic": r.topic,
+                    "reread_events": count,
+                    "last_read_at": _iso(r.read_at),
+                    "complete": complete,
+                },
+            )
 
     def _check_token(self) -> None:
         """Replace a token Salesforce no longer honours: Pub/Sub would deliver nothing, silently.
@@ -806,6 +842,10 @@ class _Invocation:
         # seconds) of the last event read that had one. They bound the read time (``_record_read_at``).
         self.last_was_keepalive: dict[str, bool] = {}
         self.last_event_at: dict[str, float] = {}
+        # Per channel: events read again after a rejected replay id (``_count_reread``), and whether an
+        # event newer than the last read was reached.
+        self.reread: dict[str, int] = {}
+        self.reread_done: set[str] = set()
         stub, close = self.pubsub_factory()
         self.readers = [
             ChannelReader(
@@ -813,6 +853,7 @@ class _Invocation:
             )
             for ct, topic in self.cfg.topics.items()
         ]
+        self.readers_by_topic = {r.topic: r for r in self.readers}
         try:
             for r in self.readers:
                 r.start()
@@ -828,6 +869,7 @@ class _Invocation:
             if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
                 # Rejected and nothing read since: read everything retained next time, skipping none.
                 self.anchors[r.topic] = 0
+        self._log_rereads()
         if reason != "hard_deadline":  # once stopped, only the committed state is written again
             self._record_read_at()
         if any(r.resource_exhausted for r in self.readers):

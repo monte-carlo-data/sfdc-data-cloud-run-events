@@ -141,6 +141,9 @@ class ChannelReader(threading.Thread):
         # like a keep-alive, but it carries no time and is not at the head of the channel).
         self.undecodable_last = False
         self.replay_reset = False  # the saved replay id was rejected; it must not be reused
+        # The rejected replay id was logged as expired after a quiet period (``read_at`` is recent): every
+        # event created at or before ``read_at`` that this pass delivers was already read once.
+        self.quiet_expiry = False
         self.resource_exhausted = False
         self.error: str | None = None
 
@@ -235,6 +238,7 @@ class ChannelReader(threading.Thread):
             "last_read_age_s": round(age) if age is not None else None,
         }
         if age is not None and 0 <= age < QUIET_EXPIRY_MAX_SECONDS:
+            self.quiet_expiry = True
             self.counters.inc("replay", "expired_after_quiet")
             log.warning(
                 "saved replay id expired after a quiet period; resuming from EARLIEST - the channel was read to "
