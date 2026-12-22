@@ -639,6 +639,10 @@ the push-stalled alarm can clear before the stalled runs are pushed (they are st
 other way, a stall recorded by an earlier version clears only when a push is accepted, Salesforce no
 longer keeps the saved position, or that event type is no longer collected.
 
+The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
+rolling back to them takes it out of the VPC, and its network interfaces can be left behind: see
+[Leaving the VPC or removing the deployment](#run-it-in-a-vpc).
+
 ## Pause and resume
 
 Pausing stops the schedule; nothing runs and nothing is read from Salesforce.
