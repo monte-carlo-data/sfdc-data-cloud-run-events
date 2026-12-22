@@ -233,7 +233,7 @@ configured container get runs and run-failure alerts.
   | CloudFormation | Create and update the stack through change sets (`aws cloudformation deploy`), with `CAPABILITY_IAM`. Not needed for Terraform |
   | IAM | Create, tag and delete the two roles and their inline policies; `iam:PassRole` on both roles (to Lambda and to EventBridge Scheduler). With `MonteCarloAgentRoleName`, also `iam:PutRolePolicy`, `iam:GetRolePolicy` and `iam:DeleteRolePolicy` on the agent's role |
   | Lambda | Create, update, tag and delete the function, including `lambda:PutFunctionConcurrency` / `lambda:DeleteFunctionConcurrency` and `lambda:PutFunctionEventInvokeConfig` / `lambda:DeleteFunctionEventInvokeConfig` |
-  | EC2 | Only to [run it in a VPC](#run-it-in-a-vpc): `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups` and `ec2:DescribeVpcs`, which Lambda checks when the function is given subnets |
+  | EC2 | Only to [run it in a VPC](#run-it-in-a-vpc): `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVpcs` and `ec2:GetSecurityGroupsForVpc`, which Lambda checks when the function is given subnets, and `ec2:DescribeNetworkInterfaces`, which lets CloudFormation wait for the function's network interfaces to be deleted when you delete the stack |
   | EventBridge Scheduler | Create, update, tag and delete the schedule |
   | S3 | Create the state bucket and set its encryption, versioning, lifecycle, ownership controls, public access block and bucket policy (not needed with an existing bucket). For CloudFormation, also `s3:GetObject` on the uploaded zip |
   | CloudWatch Logs | Create the log group, set its retention, create the metric filter |
@@ -425,7 +425,8 @@ security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces)
 CloudFormation, `subnet_ids` and `security_group_ids` with Terraform. Set both or neither. The
 function's role then also gets the EC2 permissions Lambda needs to create and delete the function's
 network interfaces in those subnets (the same actions as the AWS managed policy
-`AWSLambdaVPCAccessExecutionRole`).
+`AWSLambdaVPCAccessExecutionRole`), and a statement that denies those actions to the function's own
+code, so only Lambda can use them.
 
 ```bash
 aws cloudformation deploy ... --parameter-overrides ... \
@@ -444,8 +445,8 @@ A function in a VPC gets no public IP address, so the VPC must give these subnet
 | S3 in the region (the state bucket) | 443 | NAT gateway, or a gateway VPC endpoint on the subnets' route table |
 
 Salesforce and Monte Carlo are reached over the internet, so the subnets need a NAT gateway or
-another route to the internet even with VPC endpoints. Lambda delivers the function's logs to
-CloudWatch Logs itself, outside your VPC, so logs need no route.
+another route to the internet even with VPC endpoints. The table has no row for CloudWatch Logs:
+the function's code doesn't call it; Lambda collects what the function prints and delivers it.
 
 - **Subnets:** private subnets whose route table sends `0.0.0.0/0` to a NAT gateway. A public
   subnet with only an internet gateway doesn't work: the function has no public IP there. Pick
@@ -453,20 +454,43 @@ CloudWatch Logs itself, outside your VPC, so logs need no route.
   problem.
 - **Security groups:** no inbound rules are needed. Outbound, allow TCP 443 and 7443 to
   `0.0.0.0/0` (Salesforce's and Monte Carlo's addresses change), or keep the default "all outbound".
-  With VPC endpoints, their security group must accept 443 from the function's group.
+  If the VPC uses your own DNS servers instead of the Amazon-provided one, also allow UDP and TCP 53
+  to them. With VPC endpoints, their security group must accept 443 from the function's group.
 - **DNS:** the VPC needs DNS resolution (`enableDnsSupport`), and `enableDnsHostnames` too for a
   Secrets Manager endpoint with private DNS.
 - **Fixed outbound address:** everything leaves through the NAT gateway's Elastic IP. If your
   Salesforce org restricts logins by IP address, allow that address for the integration user.
-- **Network cost:** a NAT gateway costs about $33 a month in us-east-1 plus $0.045 per GB, and an
-  interface endpoint about $7.30 a month per Availability Zone; the collector sends and receives
-  little data. If the VPC already has a NAT gateway, nothing is added.
+- **Network cost:** a new NAT gateway is charged by the hour and per GB it processes, plus its
+  public IPv4 address; an interface endpoint by the hour in each Availability Zone and per GB. See
+  [VPC pricing](https://aws.amazon.com/vpc/pricing/) and
+  [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/). The collector sends and
+  receives little data, and if the VPC already has a NAT gateway, nothing is added.
 
 The first deployment, and any change of subnets or security groups, takes a few minutes longer while
 Lambda creates the network interfaces. To check the network before the schedule starts, deploy
 paused and [run it once by hand](#start-paused-and-run-once-by-hand): a run that can't reach a
 destination fails with a connection error or a timeout instead of an invocation summary with
-status `ok`. To take the function out of the VPC, deploy again with both values empty.
+status `ok`.
+
+**Leaving the VPC or removing the deployment.** To take the function out of the VPC, deploy again
+with both values empty. Lambda deletes the function's network interfaces afterwards, which can take
+up to 20 minutes, and it uses the function's role to do it. Both tools remove the role's EC2
+permissions in the same update or deletion, often before Lambda is done, so network interfaces can
+be left behind. They block deleting the subnets or security groups they use. To find them, look in
+the EC2 console under Network interfaces, or run:
+
+```bash
+aws ec2 describe-network-interfaces \
+    --filters Name=interface-type,Values=interface Name=description,Values="AWS Lambda VPC ENI-mc-sfdc-run-events*" \
+    --query 'NetworkInterfaces[].[NetworkInterfaceId,Status,Description]' --output text
+```
+
+The function's interfaces have the type `interface` and a description starting with
+`AWS Lambda VPC ENI-` followed by the function's name (`mc-sfdc-run-events` above; use yours).
+Once an interface's status is `available`, delete it with
+`aws ec2 delete-network-interface --network-interface-id eni-...`. When you delete a CloudFormation
+stack, CloudFormation itself waits for the interfaces to be deleted if you can call
+`ec2:DescribeNetworkInterfaces`.
 
 ## Write your own infrastructure code
 
@@ -484,18 +508,21 @@ reference, and keep these the same:
   60 seconds' maximum event age. Retries would only pile up runs that the next minute repeats.
 - **The state:** an S3 bucket with versioning (an older checkpoint version is how you recover if
   the state is ever damaged), encryption, all public access blocked, HTTPS only, and a prefix ending
-  in `/` that no other collector uses. Don't let a lifecycle rule expire current objects.
+  in `/` that no other collector uses. Expire noncurrent versions after a few days (the templates
+  keep them 7 days), but don't let a lifecycle rule expire current objects.
 - **The IAM policy:** `secretsmanager:GetSecretValue` on the two secrets (and `kms:Decrypt` through
   Secrets Manager for a customer managed key), `s3:GetObject` and `s3:PutObject` on the state
   prefix, `s3:ListBucket` on the bucket without a prefix condition (the collector needs "not found"
   for a missing object), `logs:CreateLogStream` and `logs:PutLogEvents` on the log group, and in a
-  VPC the network interface actions above.
+  VPC the network interface actions above, with the deny for the function's own code.
 - **Logs:** the log group `/montecarlo/sfdc-run-events` (the Monte Carlo agent and support look for
-  that name), text log format.
+  that name), text log format, and a retention period (the templates default to 30 days).
 - **The environment variables** the [README](../README.md#configuration) lists, with `EVENT_TYPES`
   set to `data_stream,data_graph,search_index`.
 - **The alarms:** errors and throttles on the function (3 of 3 five-minute periods), and the
-  push-stalled alarm with its log metric filter on the invocation summary line. Copy the filter
+  push-stalled alarm with its log metric filter on the invocation summary line: the maximum of the
+  metric over 2 of 2 five-minute periods above the threshold (1800 seconds by default). Treat
+  missing data as not breaching on all three, since a quiet minute has no data. Copy the filter
   pattern from the template: without it, a push that keeps failing raises no alarm, because the
   function itself succeeds.
 
@@ -724,8 +751,10 @@ if it holds objects. So choose first:
 - **Remove everything:** delete every object version in the bucket (it is versioned, so deleting
   the current objects is not enough), then `terraform destroy`.
 
-**In a VPC**, with either tool, Lambda removes the function's network interfaces some minutes after
-the function is deleted; until then the subnets and security groups it used can't be deleted.
+**In a VPC**, with either tool, Lambda deletes the function's network interfaces up to 20 minutes
+after the function is deleted, and the role's EC2 permissions can be gone before it is done, leaving
+interfaces behind. Until they are deleted, the subnets and security groups they use can't be
+deleted. See [Leaving the VPC or removing the deployment](#run-it-in-a-vpc) to find and delete them.
 
 ## Salesforce API and event usage
 
@@ -1042,7 +1071,8 @@ with a `level` and a `msg`.
 |---|---|
 | Stack fails: *decreases account's UnreservedConcurrentExecution below its minimum value* | Reserving 1 execution would take the region below the minimum unreserved concurrency the error names. Request a higher Lambda concurrency quota, or lower other functions' reservations |
 | Stack fails: *S3 Error Code: NoSuchKey* or *PermanentRedirect* | The zip is not at `s3://PackageS3Bucket/PackageS3Key`, or the bucket is in another region |
-| Stack fails: *SubnetIds and SecurityGroupIds must both be set*, or Lambda refuses the role's permissions for EC2 network interfaces | Give both `SubnetIds` and `SecurityGroupIds`, or neither. The template adds the network interface permissions to the role itself; with your own role, add them (see [Write your own infrastructure code](#write-your-own-infrastructure-code)) |
+| Stack fails: *SubnetIds and SecurityGroupIds must both be set* | Give both `SubnetIds` and `SecurityGroupIds`, or neither |
+| Stack update fails when you first set `SubnetIds`: *The provided execution role does not have permissions to call CreateNetworkInterface on EC2* | A timing failure: the update adds the EC2 permissions to the role and moves the function into the VPC together, and Lambda checked the role before the new permissions reached it. The stack rolls back; deploy again with the same values. Terraform retries this by itself. With your own infrastructure code, give the role the permissions (see [Write your own infrastructure code](#write-your-own-infrastructure-code)) |
 | `Runtime.ImportModuleError` mentioning `cygrpc`, `_rust` or `.so` | The zip's architecture doesn't match `Architecture` / `architecture` |
 | `invalid_grant` from Salesforce | JWT Bearer setup: user not pre-authorized for the connected app, certificate doesn't match the private key, wrong `username` or `client_id`, or a sandbox without `SalesforceLoginUrl=https://test.salesforce.com` |
 | `AccessDeniedException` reading a secret | Wrong ARN, the secret is in another region, or it uses a customer managed KMS key that wasn't passed as `SecretsKmsKeyArn` |

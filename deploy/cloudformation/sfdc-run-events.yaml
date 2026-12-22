@@ -4,11 +4,6 @@ Description: >-
   that reads Salesforce Data Cloud job status events and sends job runs to Monte Carlo.
 
 Metadata:
-  # W1033: cfn-lint checks VpcConfig with the empty default of SubnetIds and SecurityGroupIds, which
-  # the UseVpc condition never lets reach it.
-  cfn-lint:
-    config:
-      ignore_checks: [W1033]
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Package }
@@ -204,7 +199,9 @@ Conditions:
   CreateLogGroupCond: !Equals [!Ref CreateLogGroup, "true"]
   NotifyAlarms: !Not [!Equals [!Ref AlarmSnsTopicArn, ""]]
   GrantAgentLogRead: !Not [!Equals [!Ref MonteCarloAgentRoleName, ""]]
-  UseVpc: !Not [!Equals [!Ref SubnetIds, ""]]
+  UseVpc: !And
+    - !Not [!Equals [!Ref SubnetIds, ""]]
+    - !Not [!Equals [!Ref SecurityGroupIds, ""]]
 
 Resources:
   StateBucket:
@@ -319,11 +316,12 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/montecarlo/sfdc-run-events:*"
-              # Only in a VPC: Lambda uses the function's role to create and remove its network
+              # Only in a VPC: Lambda uses the function's role to create and delete its network
               # interfaces in the subnets. The same EC2 actions as the AWS managed policy
               # AWSLambdaVPCAccessExecutionRole; EC2 doesn't let them be limited to given subnets
-              # for Lambda. In the role itself, not a separate policy, so they exist before the
-              # function is created and are removed only after it is deleted.
+              # for Lambda. When the function leaves the VPC or the stack is deleted, these
+              # statements go with the role update or deletion, which can come before Lambda has
+              # deleted the interfaces; see "Run it in a VPC" in docs/deployment.md.
               - !If
                 - UseVpc
                 - Sid: VpcNetworkInterfaces
@@ -336,6 +334,24 @@ Resources:
                     - ec2:AssignPrivateIpAddresses
                     - ec2:UnassignPrivateIpAddresses
                   Resource: "*"
+                - !Ref AWS::NoValue
+              # The function's own code can't use the actions above: the deny matches calls made
+              # with the role from inside the function, not Lambda's calls for its interfaces.
+              - !If
+                - UseVpc
+                - Sid: VpcNetworkInterfacesNotFromCode
+                  Effect: Deny
+                  Action:
+                    - ec2:CreateNetworkInterface
+                    - ec2:DescribeNetworkInterfaces
+                    - ec2:DescribeSubnets
+                    - ec2:DeleteNetworkInterface
+                    - ec2:AssignPrivateIpAddresses
+                    - ec2:UnassignPrivateIpAddresses
+                  Resource: "*"
+                  Condition:
+                    ArnEquals:
+                      lambda:SourceFunctionArn: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}"
                 - !Ref AWS::NoValue
 
   # Read-only access to the collector's logs for the Monte Carlo agent's role, so support can read

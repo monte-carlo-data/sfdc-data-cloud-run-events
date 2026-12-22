@@ -8,7 +8,8 @@ locals {
   state_bucket   = var.state_bucket_name != null ? var.state_bucket_name : aws_s3_bucket.state[0].id
   state_s3_uri   = "s3://${local.state_bucket}/${var.state_prefix}"
   notify         = var.alarm_sns_topic_arn != null ? [var.alarm_sns_topic_arn] : []
-  use_vpc        = length(var.subnet_ids) > 0
+  use_vpc        = length(var.subnet_ids) > 0 && length(var.security_group_ids) > 0
+  function_arn   = "arn:${data.aws_partition.current.partition}:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.function_name}"
 }
 
 # State bucket (only when state_bucket_name is not given)
@@ -162,11 +163,11 @@ data "aws_iam_policy_document" "function" {
     resources = ["${local.log_group_arn}:*"]
   }
 
-  # Only in a VPC: Lambda uses the function's role to create and remove its network interfaces in
+  # Only in a VPC: Lambda uses the function's role to create and delete its network interfaces in
   # the subnets. The same EC2 actions as the AWS managed policy AWSLambdaVPCAccessExecutionRole;
-  # EC2 doesn't let them be limited to given subnets for Lambda. In this policy, which the function
-  # depends on, so they exist before the function is created and are removed only after it is
-  # destroyed.
+  # EC2 doesn't let them be limited to given subnets for Lambda. When the function leaves the VPC
+  # or is destroyed, Terraform updates or destroys this policy before Lambda has deleted the
+  # interfaces; see "Run it in a VPC" in docs/deployment.md.
   dynamic "statement" {
     for_each = local.use_vpc ? [1] : []
     content {
@@ -180,6 +181,31 @@ data "aws_iam_policy_document" "function" {
         "ec2:UnassignPrivateIpAddresses",
       ]
       resources = ["*"]
+    }
+  }
+
+  # The function's own code can't use the actions above: the deny matches calls made with the role
+  # from inside the function, not Lambda's calls for its interfaces. The ARN is built from the name,
+  # as the function itself depends on this policy.
+  dynamic "statement" {
+    for_each = local.use_vpc ? [1] : []
+    content {
+      sid    = "VpcNetworkInterfacesNotFromCode"
+      effect = "Deny"
+      actions = [
+        "ec2:CreateNetworkInterface",
+        "ec2:DescribeNetworkInterfaces",
+        "ec2:DescribeSubnets",
+        "ec2:DeleteNetworkInterface",
+        "ec2:AssignPrivateIpAddresses",
+        "ec2:UnassignPrivateIpAddresses",
+      ]
+      resources = ["*"]
+      condition {
+        test     = "ArnEquals"
+        variable = "lambda:SourceFunctionArn"
+        values   = [local.function_arn]
+      }
     }
   }
 }

@@ -97,8 +97,8 @@ run "defaults" {
     error_message = "without subnets the function must run outside any VPC"
   }
   assert {
-    condition     = length([for st in data.aws_iam_policy_document.function.statement : st if st.sid == "VpcNetworkInterfaces"]) == 0
-    error_message = "without subnets the role must not get EC2 network interface permissions"
+    condition     = length([for st in data.aws_iam_policy_document.function.statement : st if startswith(coalesce(st.sid, ""), "VpcNetworkInterfaces")]) == 0
+    error_message = "without subnets the role must not get EC2 network interface statements"
   }
 }
 
@@ -117,6 +117,15 @@ run "in_a_vpc" {
   assert {
     condition     = length([for st in data.aws_iam_policy_document.function.statement : st if st.sid == "VpcNetworkInterfaces" && contains(st.actions, "ec2:CreateNetworkInterface") && contains(st.actions, "ec2:DeleteNetworkInterface")]) == 1
     error_message = "in a VPC the role must be able to create and delete the function's network interfaces"
+  }
+  assert {
+    condition = length([
+      for st in data.aws_iam_policy_document.function.statement : st
+      if st.sid == "VpcNetworkInterfacesNotFromCode" && st.effect == "Deny" && contains(st.actions, "ec2:CreateNetworkInterface")
+      && one(st.condition).test == "ArnEquals" && one(st.condition).variable == "lambda:SourceFunctionArn"
+      && toset(one(st.condition).values) == toset(["arn:aws:lambda:us-east-1:111122223333:function:mc-sfdc-run-events"])
+    ]) == 1
+    error_message = "in a VPC the function's own code must be denied the EC2 network interface actions"
   }
 }
 
@@ -149,6 +158,17 @@ run "subnet_arn_is_refused" {
   }
 
   expect_failures = [var.subnet_ids]
+}
+
+run "bad_security_group_id_is_refused" {
+  command = plan
+
+  variables {
+    subnet_ids         = ["subnet-0123456789abcdef0"]
+    security_group_ids = ["default"]
+  }
+
+  expect_failures = [var.security_group_ids]
 }
 
 run "agent_role_can_read_logs" {

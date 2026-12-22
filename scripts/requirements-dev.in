@@ -3,5 +3,7 @@
 -r ../requirements.txt
 grpcio-tools
 pytest
+# Reads the CloudFormation template in tests/test_cloudformation.py.
+pyyaml
 ruff
 pip
