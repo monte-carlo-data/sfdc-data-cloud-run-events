@@ -756,9 +756,14 @@ class _Invocation:
         expired with its event (no event for longer than Salesforce keeps them), so did every older
         event, and EARLIEST delivers only new ones; a rejection while older events are still kept makes
         Salesforce deliver them all again. The count shows that cost; nothing else changes.
+
+        A re-read that ends at the rejected position does not save it again, so the next invocation reads
+        the channel from EARLIEST once more, without a rejection (``reread_follow_up``): counted the same way.
         """
         reader = self.readers_by_topic.get(topic)
-        if reader is None or not reader.quiet_expiry or reader.read_at is None or created_ms is None:
+        if reader is None or reader.read_at is None or created_ms is None:
+            return
+        if not reader.quiet_expiry and topic not in self.reread_follow_up:
             return
         if created_ms / 1000 <= reader.read_at:
             self.counters.inc("replay", "reread_events")
@@ -828,7 +833,7 @@ class _Invocation:
         self.summary["token_check_result"] = result
 
     def _read(self) -> None:
-        from .pubsub import ChannelReader
+        from .pubsub import QUIET_EXPIRY_MAX_SECONDS, ChannelReader
 
         now = time.monotonic()
         latest_end = self.hard_deadline - PUSH_RESERVE_SECONDS
@@ -846,6 +851,17 @@ class _Invocation:
         # event newer than the last read was reached.
         self.reread: dict[str, int] = {}
         self.reread_done: set[str] = set()
+        # Channels read from EARLIEST again because the last pass ended at a rejected replay id (no saved
+        # position, anchor 0), with a read time recent enough to tell old events from new ones.
+        now_s = time.time()
+        self.reread_follow_up: set[str] = {
+            t
+            for t in self.cfg.topics.values()
+            if t not in self.replay_ids
+            and self.anchors.get(t) == 0
+            and (at := self.read_at.get(t)) is not None
+            and 0 <= now_s - at < QUIET_EXPIRY_MAX_SECONDS
+        }
         stub, close = self.pubsub_factory()
         self.readers = [
             ChannelReader(

@@ -2210,6 +2210,24 @@ def test_the_re_read_is_counted_only_on_the_invocation_that_was_rejected(caplog)
     assert not _reread_lines(caplog) and not _summary_counters(caplog)["replay"]
 
 
+def test_a_re_read_that_ends_at_the_rejected_position_counts_the_next_read_too(caplog):
+    """The rejected position is not saved again, so the next run reads from EARLIEST once more: counted."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=2)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()  # re-reads both events and ends at the rejected position
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"]
+    pushed_before = len(w.pusher.runs)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert [p for t, _, p in w.org.subscribes if t == DS_TOPIC][-1] == 1  # EARLIEST, no rejection
+    assert _summary_counters(caplog)["replay"] == {"reread_events": 2}
+    lines = _reread_lines(caplog)
+    assert len(lines) == 1 and lines[0].reread_events == 2 and lines[0].complete is True
+    assert len(w.pusher.runs) - pushed_before == 2  # unchanged: the runs are sent again
+
+
 def test_a_possible_gap_is_not_reported_as_a_re_read(caplog):
     """No read time: the collector cannot tell old events from new ones, so it counts nothing."""
     w = World(jobs=JOBS)
@@ -2224,9 +2242,10 @@ def test_a_possible_gap_is_not_reported_as_a_re_read(caplog):
 
 
 def test_a_re_read_stopped_by_the_read_budget_says_it_continues(caplog):
-    w = World(jobs=JOBS, read_budget_seconds=1.0)
+    w = World(jobs=JOBS)
     last = _quiet_channel_with_retained_history(w, n=150)
     w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.cfg.read_budget_seconds = 1.0
     w.org.batch_gap[DS_TOPIC] = 3.0  # the second batch comes after the budget
     w.cfg.quiet_seconds = 5.0  # and the pause before it is not taken for the channel's end
     with caplog.at_level(logging.INFO):
