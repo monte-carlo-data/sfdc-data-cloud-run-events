@@ -184,9 +184,10 @@ data "aws_iam_policy_document" "function" {
     }
   }
 
-  # The function's own code can't use the actions above: the deny matches calls made with the role
-  # from inside the function, not Lambda's calls for its interfaces. The ARN is built from the name,
-  # as the function itself depends on this policy.
+  # The function's own code can't use the actions above, nor ec2:DetachNetworkInterface (as in AWS's
+  # example): the deny matches calls made with the role from inside the function, not Lambda's calls
+  # for its interfaces. The ARN is built from the name, as the function itself depends on this
+  # policy.
   dynamic "statement" {
     for_each = local.use_vpc ? [1] : []
     content {
@@ -199,6 +200,7 @@ data "aws_iam_policy_document" "function" {
         "ec2:DeleteNetworkInterface",
         "ec2:AssignPrivateIpAddresses",
         "ec2:UnassignPrivateIpAddresses",
+        "ec2:DetachNetworkInterface",
       ]
       resources = ["*"]
       condition {

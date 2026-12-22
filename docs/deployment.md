@@ -422,7 +422,8 @@ checksum check still applies.
 
 If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
 security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
-CloudFormation, `subnet_ids` and `security_group_ids` with Terraform. Set both or neither. The
+CloudFormation, `subnet_ids` and `security_group_ids` with Terraform. Set both or neither: one
+without the other is refused. The
 function's role then also gets the EC2 permissions Lambda needs to create and delete the function's
 network interfaces in those subnets (the same actions as the AWS managed policy
 `AWSLambdaVPCAccessExecutionRole`), and a statement that denies those actions to the function's own
@@ -475,22 +476,24 @@ status `ok`.
 **Leaving the VPC or removing the deployment.** To take the function out of the VPC, deploy again
 with both values empty. Lambda deletes the function's network interfaces afterwards, which can take
 up to 20 minutes, and it uses the function's role to do it. Both tools remove the role's EC2
-permissions in the same update or deletion, often before Lambda is done, so network interfaces can
-be left behind. They block deleting the subnets or security groups they use. To find them, look in
-the EC2 console under Network interfaces, or run:
+permissions in the same update or deletion, before Lambda is done, so network interfaces can be
+left behind. They block deleting the subnets or security groups they use. To find them, look in
+the EC2 console under Network interfaces, or run this with the function's subnet ids (or use
+`Name=group-id,Values=sg-...` with its security groups):
 
 ```bash
 aws ec2 describe-network-interfaces \
-    --filters Name=interface-type,Values=interface Name=description,Values="AWS Lambda VPC ENI-mc-sfdc-run-events*" \
+    --filters Name=interface-type,Values=interface "Name=description,Values=AWS Lambda VPC ENI-*" \
+              Name=subnet-id,Values=subnet-0123456789abcdef0,subnet-0fedcba9876543210 \
     --query 'NetworkInterfaces[].[NetworkInterfaceId,Status,Description]' --output text
 ```
 
-The function's interfaces have the type `interface` and a description starting with
-`AWS Lambda VPC ENI-` followed by the function's name (`mc-sfdc-run-events` above; use yours).
-Once an interface's status is `available`, delete it with
-`aws ec2 delete-network-interface --network-interface-id eni-...`. When you delete a CloudFormation
-stack, CloudFormation itself waits for the interfaces to be deleted if you can call
-`ec2:DescribeNetworkInterfaces`.
+While Lambda still manages an interface its type is `lambda` and it can't be deleted by hand. An
+interface Lambda has left behind has the type `interface`; delete it with
+`aws ec2 delete-network-interface --network-interface-id eni-...`. If the command returns nothing,
+wait 20 minutes and run it again. An interface that another function with the same subnets and
+security groups still uses is kept. When you delete a CloudFormation stack, CloudFormation itself
+waits for the interfaces to be deleted if you can call `ec2:DescribeNetworkInterfaces`.
 
 ## Write your own infrastructure code
 

@@ -121,7 +121,7 @@ run "in_a_vpc" {
   assert {
     condition = length([
       for st in data.aws_iam_policy_document.function.statement : st
-      if st.sid == "VpcNetworkInterfacesNotFromCode" && st.effect == "Deny" && contains(st.actions, "ec2:CreateNetworkInterface")
+      if st.sid == "VpcNetworkInterfacesNotFromCode" && st.effect == "Deny" && contains(st.actions, "ec2:CreateNetworkInterface") && contains(st.actions, "ec2:DetachNetworkInterface")
       && one(st.condition).test == "ArnEquals" && one(st.condition).variable == "lambda:SourceFunctionArn"
       && toset(one(st.condition).values) == toset(["arn:aws:lambda:us-east-1:111122223333:function:mc-sfdc-run-events"])
     ]) == 1

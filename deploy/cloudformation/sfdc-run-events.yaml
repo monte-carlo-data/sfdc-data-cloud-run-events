@@ -335,8 +335,9 @@ Resources:
                     - ec2:UnassignPrivateIpAddresses
                   Resource: "*"
                 - !Ref AWS::NoValue
-              # The function's own code can't use the actions above: the deny matches calls made
-              # with the role from inside the function, not Lambda's calls for its interfaces.
+              # The function's own code can't use the actions above, nor
+              # ec2:DetachNetworkInterface (as in AWS's example): the deny matches calls made with
+              # the role from inside the function, not Lambda's calls for its interfaces.
               - !If
                 - UseVpc
                 - Sid: VpcNetworkInterfacesNotFromCode
@@ -348,6 +349,7 @@ Resources:
                     - ec2:DeleteNetworkInterface
                     - ec2:AssignPrivateIpAddresses
                     - ec2:UnassignPrivateIpAddresses
+                    - ec2:DetachNetworkInterface
                   Resource: "*"
                   Condition:
                     ArnEquals:

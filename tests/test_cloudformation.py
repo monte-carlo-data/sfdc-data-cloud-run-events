@@ -1,17 +1,22 @@
 """Resolves the CloudFormation template's conditions and rules for given parameter values.
 
 Covers the optional VPC placement: with SubnetIds and SecurityGroupIds empty the resources must be
-exactly those of the template without the VPC parts, so upgrading a stack changes nothing.
+exactly those of the template before the VPC option, so upgrading a stack changes nothing. Those are
+in tests/cloudformation_without_vpc.json, the resolved resources of the template before the VPC
+option (run this file with --regenerate-snapshot TEMPLATE to write it again from another template).
+A change to the template that applies without a VPC must update that file in the same change.
 """
 
-import copy
+import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "deploy/cloudformation/sfdc-run-events.yaml"
+SNAPSHOT = Path(__file__).resolve().parent / "cloudformation_without_vpc.json"
 NO_VALUE = object()
 PSEUDO = {
     "AWS::Partition": "aws",
@@ -29,6 +34,7 @@ EC2_ACTIONS = [
     "ec2:AssignPrivateIpAddresses",
     "ec2:UnassignPrivateIpAddresses",
 ]
+DENIED_ACTIONS = [*EC2_ACTIONS, "ec2:DetachNetworkInterface"]
 
 
 class _Loader(yaml.SafeLoader):
@@ -52,8 +58,8 @@ def _intrinsic(loader, suffix, node):
 _Loader.add_multi_constructor("!", _intrinsic)
 
 
-def _template():
-    return yaml.load(TEMPLATE.read_text(), Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
+def _template(path=TEMPLATE):
+    return yaml.load(Path(path).read_text(), Loader=_Loader)  # noqa: S506 - a SafeLoader subclass
 
 
 def _params(template, **values):
@@ -136,40 +142,15 @@ def _rules_pass(template, **values):
     )
 
 
-def _without_vpc(node):
-    """The node without its VPC parts: every `!If [UseVpc, x, !Ref AWS::NoValue]` removed."""
-    if isinstance(node, list):
-        return [_without_vpc(item) for item in node if not _is_vpc_only(item)]
-    if isinstance(node, dict):
-        return {k: _without_vpc(v) for k, v in node.items() if not _is_vpc_only(v)}
-    return node
-
-
-def _is_vpc_only(node):
-    return (
-        isinstance(node, dict)
-        and list(node) == ["Fn::If"]
-        and node["Fn::If"][0] == "UseVpc"
-        and node["Fn::If"][2] == {"Ref": "AWS::NoValue"}
-    )
-
-
 def _vpc_statements(resources):
     policy = resources["FunctionRole"]["Properties"]["Policies"][0]["PolicyDocument"]
     return [s for s in policy["Statement"] if s.get("Sid", "").startswith("VpcNetwork")]
 
 
-def test_without_vpc_values_the_resources_are_those_of_the_template_without_vpc():
+def test_without_vpc_values_the_resources_are_those_before_the_vpc_option():
     template = _template()
-    stripped = _without_vpc(copy.deepcopy(template["Resources"]))
-    for name in ("UseVpc", "SubnetIds", "SecurityGroupIds"):
-        assert name not in repr(stripped), f"{name} is used outside an `!If [UseVpc, x, NoValue]`"
-
     _, resources = _resolve(template)
-    _, expected = _resolve({**template, "Resources": stripped})
-    assert resources == expected
-    assert "VpcConfig" not in resources["Function"]["Properties"]
-    assert _vpc_statements(resources) == []
+    assert resources == json.loads(SNAPSHOT.read_text())
     assert _rules_pass(template)
 
 
@@ -192,7 +173,7 @@ def test_in_a_vpc_the_function_gets_the_subnets_groups_and_ec2_permissions():
     assert deny == {
         "Sid": "VpcNetworkInterfacesNotFromCode",
         "Effect": "Deny",
-        "Action": EC2_ACTIONS,
+        "Action": DENIED_ACTIONS,
         "Resource": "*",
         "Condition": {
             "ArnEquals": {
@@ -231,3 +212,8 @@ def test_parameter_patterns(name, good, bad):
     assert re.fullmatch(pattern, "")
     assert re.fullmatch(pattern, good)
     assert not re.fullmatch(pattern, bad)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--regenerate-snapshot"]:
+    _, resolved = _resolve(_template(sys.argv[2]))
+    SNAPSHOT.write_text(json.dumps(resolved, indent=2, sort_keys=True) + "\n")
