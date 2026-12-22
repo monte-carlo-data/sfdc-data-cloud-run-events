@@ -57,12 +57,10 @@ The collector only reads from Salesforce. It never changes anything there.
 time and status, the error message Salesforce gives for a failed run, and the job type. No records
 from your Data Cloud data are read or sent.
 
-**Network:** the function runs outside any VPC and makes outbound HTTPS connections only, to your
-Salesforce My Domain, to `api.pubsub.salesforce.com` on port 7443, to the Monte Carlo ingestion
-endpoint, and to AWS services in the region (Secrets Manager, S3, CloudWatch Logs). The
-CloudFormation template and the Terraform module have no option to place the function in a VPC. If
-your AWS policy requires every Lambda function to run in a VPC, you can't deploy this version as it
-is.
+**Network:** the function makes outbound connections only, to your Salesforce My Domain, to
+`api.pubsub.salesforce.com` on port 7443, to the Monte Carlo ingestion endpoint, and to Secrets
+Manager and S3 in the region. Nothing connects to it. By default it runs outside any VPC; to run it
+in one of your VPCs, see [Run it in a VPC](#run-it-in-a-vpc).
 
 ## What gets created
 
@@ -75,7 +73,7 @@ The CloudFormation template (`deploy/cloudformation/sfdc-run-events.yaml`) and t
 | EventBridge Scheduler schedule | `rate(1 minute)`, no retries; disabling it pauses the collector |
 | S3 bucket for state | Encrypted (SSE-S3), all public access blocked, HTTPS only, versioned (old versions expire after 7 days). Kept when the stack is deleted (CloudFormation); for Terraform, see [Remove it](#remove-it) before running `terraform destroy`. To redeploy without losing the collector's position, pass the kept bucket as `StateBucketName` / `state_bucket_name`. Skipped if you give an existing bucket |
 | CloudWatch log group | `/montecarlo/sfdc-run-events`, retention configurable (30 days by default) |
-| IAM role for the function | Read the two secrets, read and write objects under the state prefix, list the state bucket (so a missing object reads as "not found"; this lets it see the names, not the contents, of every object in that bucket), write to the log group. Nothing else |
+| IAM role for the function | Read the two secrets, read and write objects under the state prefix, list the state bucket (so a missing object reads as "not found"; this lets it see the names, not the contents, of every object in that bucket), write to the log group. In a VPC, also create and delete the function's network interfaces. Nothing else |
 | IAM role for the schedule | Invoke this function only |
 | CloudWatch alarms | `<function name>-errors` (the function fails), `<function name>-throttles` (runs couldn't start) and `<function name>-push-stalled` (runs have been waiting to reach Monte Carlo longer than 30 minutes, configurable), optionally notifying an SNS topic |
 | CloudWatch Logs metric filter | Turns the waiting time each run reports into the metric the push-stalled alarm watches |
@@ -235,6 +233,7 @@ configured container get runs and run-failure alerts.
   | CloudFormation | Create and update the stack through change sets (`aws cloudformation deploy`), with `CAPABILITY_IAM`. Not needed for Terraform |
   | IAM | Create, tag and delete the two roles and their inline policies; `iam:PassRole` on both roles (to Lambda and to EventBridge Scheduler). With `MonteCarloAgentRoleName`, also `iam:PutRolePolicy`, `iam:GetRolePolicy` and `iam:DeleteRolePolicy` on the agent's role |
   | Lambda | Create, update, tag and delete the function, including `lambda:PutFunctionConcurrency` / `lambda:DeleteFunctionConcurrency` and `lambda:PutFunctionEventInvokeConfig` / `lambda:DeleteFunctionEventInvokeConfig` |
+  | EC2 | Only to [run it in a VPC](#run-it-in-a-vpc): `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVpcs` and `ec2:GetSecurityGroupsForVpc`, which Lambda checks when the function is given subnets, and `ec2:DescribeNetworkInterfaces`, which lets CloudFormation wait for the function's network interfaces to be deleted when you delete the stack |
   | EventBridge Scheduler | Create, update, tag and delete the schedule |
   | S3 | Create the state bucket and set its encryption, versioning, lifecycle, ownership controls, public access block and bucket policy (not needed with an existing bucket). For CloudFormation, also `s3:GetObject` on the uploaded zip |
   | CloudWatch Logs | Create the log group, set its retention, create the metric filter |
@@ -389,6 +388,8 @@ module "sfdc_run_events" {
   monte_carlo_etl_container_uuid = "<etl-container-uuid>" # see "Find the ETL container UUID"
   # salesforce_login_url         = "https://test.salesforce.com"  # for a sandbox
   # schedule_enabled             = false  # to run it once by hand before the schedule starts
+  # subnet_ids                   = ["subnet-...", "subnet-..."]  # to run it in a VPC, see "Run it in a VPC"
+  # security_group_ids           = ["sg-..."]
 }
 ```
 
@@ -416,6 +417,129 @@ the zip in a pipeline step that runs before both and set `package_path` instead.
 
 `package_url` lets you download from another HTTPS location, such as an internal mirror; the
 checksum check still applies.
+
+## Run it in a VPC
+
+The VPC option is in the template and the module of the releases after 0.3.1. The template and the
+module of 0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
+
+If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
+security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
+CloudFormation, `subnet_ids` and `security_group_ids` with Terraform. Set both or neither: one
+without the other is refused. The function's role then also gets the EC2 permissions Lambda needs
+to create and delete the function's
+network interfaces in those subnets (the same actions as the AWS managed policy
+`AWSLambdaVPCAccessExecutionRole`), and a statement that denies those actions to the function's own
+code, so only Lambda can use them.
+
+```bash
+aws cloudformation deploy ... --parameter-overrides ... \
+    SubnetIds=subnet-0123456789abcdef0,subnet-0fedcba9876543210 \
+    SecurityGroupIds=sg-0123456789abcdef0
+```
+
+A function in a VPC gets no public IP address, so the VPC must give these subnets outbound access:
+
+| Destination | Port | How |
+|---|---|---|
+| Your Salesforce My Domain (`<my-domain>.my.salesforce.com`; logins and REST calls) | 443 | NAT gateway (or another route to the internet) |
+| `api.pubsub.salesforce.com` (Pub/Sub API, gRPC) | 7443 | NAT gateway |
+| The Monte Carlo ingestion endpoint (`MonteCarloIngestEndpoint` / `monte_carlo_ingest_endpoint`) | 443 | NAT gateway |
+| Secrets Manager in the region | 443 | NAT gateway, or an interface VPC endpoint with private DNS |
+| S3 in the region (the state bucket) | 443 | NAT gateway, or a gateway VPC endpoint on the subnets' route table |
+
+Salesforce and Monte Carlo are reached over the internet, so the subnets need a NAT gateway or
+another route to the internet even with VPC endpoints. The table has no row for CloudWatch Logs:
+Lambda delivers the function's logs itself, outside your VPC, so they need no route.
+
+- **Subnets:** private subnets whose route table sends `0.0.0.0/0` to a NAT gateway. A public
+  subnet with only an internet gateway doesn't work: the function has no public IP there. Pick
+  subnets in at least two Availability Zones, so the function keeps running if one zone has a
+  problem.
+- **Security groups:** no inbound rules are needed. Outbound, allow TCP 443 and 7443 to
+  `0.0.0.0/0` (Salesforce's and Monte Carlo's addresses change), or keep the default "all outbound".
+  If the VPC uses your own DNS servers instead of the Amazon-provided one, also allow UDP and TCP 53
+  to them. With VPC endpoints, their security group must accept 443 from the function's group.
+- **DNS:** the VPC needs DNS resolution (`enableDnsSupport`), and `enableDnsHostnames` too for a
+  Secrets Manager endpoint with private DNS.
+- **Fixed outbound address:** everything leaves through the NAT gateway's Elastic IP. If your
+  Salesforce org restricts logins by IP address, allow that address for the integration user.
+- **Network cost:** a new NAT gateway is charged by the hour and per GB it processes, plus its
+  public IPv4 address; an interface endpoint by the hour in each Availability Zone and per GB. See
+  [VPC pricing](https://aws.amazon.com/vpc/pricing/) and
+  [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/). The collector sends and
+  receives little data, and if the VPC already has a NAT gateway, nothing is added.
+
+The first deployment, and any change of subnets or security groups, takes a few minutes longer while
+Lambda creates the network interfaces. To check the network before the schedule starts, deploy
+paused and [run it once by hand](#start-paused-and-run-once-by-hand): a run that can't reach a
+destination fails with a connection error or a timeout instead of an invocation summary with
+status `ok`.
+
+**Leaving the VPC or removing the deployment.** Lambda deletes the function's network interfaces
+after the function leaves the VPC or is deleted, which can take up to 20 minutes, and it uses the
+function's role to do it. When you take the function out of the VPC, both tools remove the role's
+EC2 permissions in that same update, before Lambda is done, so the interfaces are left behind;
+`terraform destroy` does the same, as it deletes the role seconds after the function. Deleting a
+CloudFormation stack is different: CloudFormation waits, up to about 20 minutes, until the
+interfaces are deleted before it deletes the role, if you can call
+`ec2:DescribeNetworkInterfaces`. Interfaces left behind block deleting the subnets or security
+groups they use.
+
+To take the function out of the VPC, or after `terraform destroy`:
+
+1. With the function in the VPC, deploy again with both values empty (skip this step for
+   `terraform destroy`).
+2. Wait 20 minutes. While Lambda still manages an interface its type is `lambda` and it can't be
+   deleted by hand; an interface Lambda has left behind has the type `interface`.
+3. Find the interfaces left behind, in the EC2 console under Network interfaces, or with the
+   function's subnet ids (or `Name=group-id,Values=sg-...` with its security groups):
+
+   ```bash
+   aws ec2 describe-network-interfaces \
+       --filters Name=interface-type,Values=interface "Name=description,Values=AWS Lambda VPC ENI-*" \
+                 Name=subnet-id,Values=subnet-0123456789abcdef0,subnet-0fedcba9876543210 \
+       --query 'NetworkInterfaces[].[NetworkInterfaceId,Status,Description]' --output text
+   ```
+
+   If it returns nothing yet, wait a few more minutes and run it again. An interface that another
+   function with the same subnets and security groups still uses is kept, and isn't listed.
+4. Delete each one: `aws ec2 delete-network-interface --network-interface-id eni-...`.
+5. Only then delete the subnets or security groups, if you no longer need them.
+
+## Write your own infrastructure code
+
+If you deploy the function with your own Terraform, CDK or templates instead of ours, use
+`deploy/cloudformation/sfdc-run-events.yaml` or `deploy/terraform` at the release you deploy as the
+reference, and keep these the same:
+
+- **One copy at a time:** reserved concurrency 1. Two copies running at once would read and write
+  the same state and push runs twice or lose positions.
+- **Timeout below the schedule:** 50 seconds, with the schedule every minute, so one run ends
+  before the next starts. 512 MB of memory, Python 3.12, handler `app.handler.handler`, the
+  architecture of the zip.
+- **The schedule:** an EventBridge Scheduler schedule, `rate(1 minute)`, input `{}`, no retries and
+  at most 60 seconds' event age; and on the function's asynchronous invocation, also 0 retries and
+  60 seconds' maximum event age. Retries would only pile up runs that the next minute repeats.
+- **The state:** an S3 bucket with versioning (an older checkpoint version is how you recover if
+  the state is ever damaged), encryption, all public access blocked, HTTPS only, and a prefix ending
+  in `/` that no other collector uses. Expire noncurrent versions after a few days (the templates
+  keep them 7 days), but don't let a lifecycle rule expire current objects.
+- **The IAM policy:** `secretsmanager:GetSecretValue` on the two secrets (and `kms:Decrypt` through
+  Secrets Manager for a customer managed key), `s3:GetObject` and `s3:PutObject` on the state
+  prefix, `s3:ListBucket` on the bucket without a prefix condition (the collector needs "not found"
+  for a missing object), `logs:CreateLogStream` and `logs:PutLogEvents` on the log group, and in a
+  VPC the network interface actions above, with the deny for the function's own code.
+- **Logs:** the log group `/montecarlo/sfdc-run-events` (the Monte Carlo agent and support look for
+  that name), text log format, and a retention period (the templates default to 30 days).
+- **The environment variables** the [README](../README.md#configuration) lists, with `EVENT_TYPES`
+  set to `data_stream,data_graph,search_index`.
+- **The alarms:** errors and throttles on the function (3 of 3 five-minute periods), and the
+  push-stalled alarm with its log metric filter on the invocation summary line: the maximum of the
+  metric over 2 of 2 five-minute periods above the threshold (1800 seconds by default). Treat
+  missing data as not breaching on all three, since a quiet minute has no data. Copy the filter
+  pattern from the template: without it, a push that keeps failing raises no alarm, because the
+  function itself succeeds.
 
 ## Start paused and run once by hand
 
@@ -641,6 +765,12 @@ if it holds objects. So choose first:
   Redeploy with `state_bucket_name` set to that bucket.
 - **Remove everything:** delete every object version in the bucket (it is versioned, so deleting
   the current objects is not enough), then `terraform destroy`.
+
+**In a VPC**, deleting the CloudFormation stack takes up to about 20 minutes longer: CloudFormation
+waits until Lambda has deleted the function's network interfaces. `terraform destroy` doesn't wait
+and deletes the role seconds after the function, so the interfaces are left behind; until they are
+deleted, the subnets and security groups they use can't be deleted. See
+[Leaving the VPC or removing the deployment](#run-it-in-a-vpc) to find and delete them.
 
 ## Salesforce API and event usage
 
@@ -957,13 +1087,16 @@ with a `level` and a `msg`.
 |---|---|
 | Stack fails: *decreases account's UnreservedConcurrentExecution below its minimum value* | Reserving 1 execution would take the region below the minimum unreserved concurrency the error names. Request a higher Lambda concurrency quota, or lower other functions' reservations |
 | Stack fails: *S3 Error Code: NoSuchKey* or *PermanentRedirect* | The zip is not at `s3://PackageS3Bucket/PackageS3Key`, or the bucket is in another region |
+| Stack fails: *SubnetIds and SecurityGroupIds must both be set* | Give both `SubnetIds` and `SecurityGroupIds`, or neither |
+| Stack update fails when you first set `SubnetIds`: *The provided execution role does not have permissions to call CreateNetworkInterface on EC2* | A timing failure: the update adds the EC2 permissions to the role and moves the function into the VPC together, and Lambda checked the role before the new permissions reached it. The stack rolls back; deploy again with the same values. Terraform retries this by itself. With your own infrastructure code, give the role the permissions (see [Write your own infrastructure code](#write-your-own-infrastructure-code)) |
 | `Runtime.ImportModuleError` mentioning `cygrpc`, `_rust` or `.so` | The zip's architecture doesn't match `Architecture` / `architecture` |
 | `invalid_grant` from Salesforce | JWT Bearer setup: user not pre-authorized for the connected app, certificate doesn't match the private key, wrong `username` or `client_id`, or a sandbox without `SalesforceLoginUrl=https://test.salesforce.com` |
 | `AccessDeniedException` reading a secret | Wrong ARN, the secret is in another region, or it uses a customer managed KMS key that wasn't passed as `SecretsKmsKeyArn` |
 | `AccessDenied` from S3 | With an existing bucket: its policy or default KMS encryption blocks the function. Allow the function's role, or use a bucket created by the stack |
+| In a VPC: connection errors or timeouts reaching Secrets Manager or S3 (such as `EndpointConnectionError` or `ConnectTimeoutError`), Salesforce, `api.pubsub.salesforce.com` or Monte Carlo, or `Task timed out after 50 seconds` | The subnets have no outbound route or the security group blocks it. Check the subnets' route table (`0.0.0.0/0` to a NAT gateway), the security group's outbound rules (TCP 443 and 7443) and, with VPC endpoints, that Secrets Manager and S3 are reachable. See [Run it in a VPC](#run-it-in-a-vpc) |
 | `401` or `403` from Monte Carlo | The ingestion key in the Monte Carlo secret is wrong, revoked or doesn't have the Ingestion scope. A 403 with `Resource not authorized for this integration key` means the key is limited to resources that don't include the ETL container's UUID: use a key that isn't limited to resources, or one that includes that UUID |
 | Runs are sent (`runs_pushed` above 0, no `push_failed`) but none appear in Monte Carlo | `MonteCarloEtlContainerUuid` / `monte_carlo_etl_container_uuid` is not the UUID of the connection's ETL container, often because the UUID on the integration's page was used. Monte Carlo accepts the pushes and ignores the runs, so the collector reports no error. Get the right UUID ([Find the ETL container UUID](#find-the-etl-container-uuid)) and deploy again with it. Runs sent with the wrong UUID are not recovered. Also check that the jobs are listed in Monte Carlo under that container: runs for jobs it doesn't list are ignored too, and with ETL job collection on several connections of one org, only the configured container's jobs get runs |
-| Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does) |
+| Timeouts connecting to Salesforce or Monte Carlo | Outbound HTTPS is blocked; the function needs internet access to the hosts listed in [What it does](#what-it-does). In a VPC, see [Run it in a VPC](#run-it-in-a-vpc) |
 | Errors alarm | The function failed in every 5-minute period for 15 minutes. The log line before the error says what failed. Nothing is lost while it fails: each run retries from the saved position |
 | Push-stalled alarm | Monte Carlo has refused or failed every push for longer than the threshold. The function keeps running and retrying, so the errors alarm stays quiet. Search the logs for `push_failed`: a `401`/`403` means the ingestion key (see above); `5xx` or timeouts mean Monte Carlo or the network is unavailable and it clears by itself; `Monte Carlo rejected the batch as invalid` names the first and last run of the batch and part of the response, so send that line to Monte Carlo support. Runs Monte Carlo names one by one for their values are skipped instead and don't stall pushing, unless `Monte Carlo named invalid runs, but too many were skipped recently; retrying them instead` is logged: the limit on skips was reached, so send those lines to Monte Carlo support too (see [Runs Monte Carlo rejects](#runs-monte-carlo-rejects)). Nothing is lost while this lasts, as long as it is resolved within the time Salesforce keeps events |
 | `Monte Carlo rejected a run as invalid; skipped it` error; `runs.skipped_invalid` in the invocation summary | Monte Carlo refused that run's values, so the collector skipped it: it never appears in Monte Carlo. `rejected_fields` says which field Monte Carlo refused and why. Send the line to Monte Carlo support; runs after it are not affected |
@@ -1003,6 +1136,8 @@ with a `level` and a `msg`.
 | `TokenCheckIntervalSeconds` | `token_check_interval_seconds` | `300` | At most one check per this long, plus 30 seconds, after the last check, login or list refresh, whatever the events do: about every 6 minutes with the default; `0` never checks it |
 | `StateBucketName` | `state_bucket_name` | create one | Existing bucket for state |
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
+| `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). Releases after 0.3.1 |
+| `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. Releases after 0.3.1 |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |
 | `LogRetentionDays` | `log_retention_days` | `30` | Log retention |
 | `PushStalledAlarmSeconds` | `push_stalled_alarm_seconds` | `1800` | How long runs may wait to reach Monte Carlo before the push-stalled alarm fires (minimum 300) |

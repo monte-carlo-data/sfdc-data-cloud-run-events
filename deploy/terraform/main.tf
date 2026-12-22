@@ -8,6 +8,8 @@ locals {
   state_bucket   = var.state_bucket_name != null ? var.state_bucket_name : aws_s3_bucket.state[0].id
   state_s3_uri   = "s3://${local.state_bucket}/${var.state_prefix}"
   notify         = var.alarm_sns_topic_arn != null ? [var.alarm_sns_topic_arn] : []
+  use_vpc        = length(var.subnet_ids) > 0 && length(var.security_group_ids) > 0
+  function_arn   = "arn:${data.aws_partition.current.partition}:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.function_name}"
 }
 
 # State bucket (only when state_bucket_name is not given)
@@ -160,6 +162,54 @@ data "aws_iam_policy_document" "function" {
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
     resources = ["${local.log_group_arn}:*"]
   }
+
+  # Only in a VPC: Lambda uses the function's role to create and delete its network interfaces in
+  # the subnets. The same EC2 actions as the AWS managed policy AWSLambdaVPCAccessExecutionRole;
+  # EC2 doesn't let them be limited to given subnets for Lambda. When the function leaves the VPC
+  # or is destroyed, Terraform updates or destroys this policy before Lambda has deleted the
+  # interfaces; see "Run it in a VPC" in docs/deployment.md.
+  dynamic "statement" {
+    for_each = local.use_vpc ? [1] : []
+    content {
+      sid = "VpcNetworkInterfaces"
+      actions = [
+        "ec2:CreateNetworkInterface",
+        "ec2:DescribeNetworkInterfaces",
+        "ec2:DescribeSubnets",
+        "ec2:DeleteNetworkInterface",
+        "ec2:AssignPrivateIpAddresses",
+        "ec2:UnassignPrivateIpAddresses",
+      ]
+      resources = ["*"]
+    }
+  }
+
+  # The function's own code can't use the actions above, nor ec2:DetachNetworkInterface (as in AWS's
+  # example): the deny matches calls made with the role from inside the function, not Lambda's calls
+  # for its interfaces. The ARN is built from the name, as the function itself depends on this
+  # policy.
+  dynamic "statement" {
+    for_each = local.use_vpc ? [1] : []
+    content {
+      sid    = "VpcNetworkInterfacesNotFromCode"
+      effect = "Deny"
+      actions = [
+        "ec2:CreateNetworkInterface",
+        "ec2:DescribeNetworkInterfaces",
+        "ec2:DescribeSubnets",
+        "ec2:DeleteNetworkInterface",
+        "ec2:AssignPrivateIpAddresses",
+        "ec2:UnassignPrivateIpAddresses",
+        "ec2:DetachNetworkInterface",
+      ]
+      resources = ["*"]
+      condition {
+        test     = "ArnEquals"
+        variable = "lambda:SourceFunctionArn"
+        values   = [local.function_arn]
+      }
+    }
+  }
 }
 
 resource "aws_iam_role" "function" {
@@ -222,6 +272,14 @@ resource "aws_lambda_function" "this" {
     log_format = "Text"
   }
 
+  dynamic "vpc_config" {
+    for_each = local.use_vpc ? [1] : []
+    content {
+      subnet_ids         = var.subnet_ids
+      security_group_ids = var.security_group_ids
+    }
+  }
+
   environment {
     variables = {
       SFDC_SECRET_ARN                   = var.salesforce_secret_arn
@@ -243,6 +301,10 @@ resource "aws_lambda_function" "this" {
     precondition {
       condition     = var.package_path == null || var.package_sha256 == null || try(filesha256(var.package_path), "") == var.package_sha256
       error_message = "The SHA-256 of package_path does not match package_sha256."
+    }
+    precondition {
+      condition     = (length(var.subnet_ids) > 0) == (length(var.security_group_ids) > 0)
+      error_message = "subnet_ids and security_group_ids must both be set (to run in a VPC) or both be empty."
     }
   }
 
