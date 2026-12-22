@@ -39,7 +39,7 @@ The Terraform module is in [`deploy/terraform`](deploy/terraform); reference it 
 | `requirements.lock` | Every runtime dependency pinned by version and hash; what goes into the zip |
 | `requirements-dev.lock` | Same, plus test, lint and build tools |
 | `scripts/build.sh` | Builds the zips and their checksums into `dist/` |
-| `scripts/lock.sh` | Regenerates both lock files from `requirements.txt` (needs [uv](https://docs.astral.sh/uv/)) |
+| `scripts/lock.sh` | Regenerates the three lock files (`requirements.lock`, `requirements-dev.lock`, `deploy/container/runtime-client.lock`) from `requirements.txt` and `deploy/container/runtime-client.in` (needs [uv](https://docs.astral.sh/uv/)) |
 | `scripts/check_versions.py` | Fails if a release pin (template, Terraform module, example, docs) differs from `app.__version__`; run by CI and the release workflow |
 | `scripts/smoke_test.sh` | Imports every module of a built zip in the AWS Lambda Python image (needs Docker) |
 | `.github/workflows/` | CI on pull requests; the release workflow, run on a `v*` tag |
@@ -87,8 +87,8 @@ SFDC_SECRET_FILE=sfdc.json STATE_DIR=./state DRY_RUN=true PYTHONPATH=.:gen \
 
 This is for testing only, not a supported way to run it.
 
-After changing `requirements.txt`, run `scripts/lock.sh` and commit both lock files; CI fails if
-they are out of date.
+After changing `requirements.txt` or `deploy/container/runtime-client.in`, run `scripts/lock.sh`
+and commit the three lock files; CI fails if they are out of date.
 
 Build and check the zips:
 

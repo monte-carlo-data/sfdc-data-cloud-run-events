@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Regenerates the two lock files from requirements.txt. Run after changing requirements.txt and
-# commit both files.
+# Regenerates the three lock files from requirements.txt and deploy/container/runtime-client.in. Run
+# after changing either and commit all three.
 #
 #   requirements-dev.lock  everything for tests, lint and the stub generator (any OS)
 #   requirements.lock      what goes into the Lambda zip: requirements.txt without boto3, which the
@@ -40,6 +40,9 @@ uv pip compile "${common[@]}" --python-platform x86_64-manylinux_2_28 \
 
 # The same lock builds both zips. Resolve again for arm64 and stop if the package set differs (a
 # dependency needed on one architecture only), because one lock can't express that for build.sh.
+# Each arm64 resolution starts from a copy of the x86_64 lock, so uv prefers the same versions:
+# from an empty file it would pick the newest release of any package the constraints don't pin.
+cp requirements.lock "$tmp/arm64.lock"
 uv pip compile "${common[@]}" --python-platform aarch64-manylinux_2_28 \
   --constraint "$tmp/constraints.txt" "${no_emit[@]}" \
   --output-file "$tmp/arm64.lock" "$tmp/runtime.in"
@@ -54,6 +57,9 @@ fi
 uv pip compile "${common[@]}" --python-platform x86_64-manylinux_2_28 \
   --constraint "$tmp/constraints.txt" --output-file deploy/container/runtime-client.lock \
   deploy/container/runtime-client.in
+# awslambdaric, simplejson and snapshot-restore-py are not in the dev lock, so nothing but this
+# copy keeps the arm64 resolution on the versions just written.
+cp deploy/container/runtime-client.lock "$tmp/runtime-client-arm64.lock"
 uv pip compile "${common[@]}" --python-platform aarch64-manylinux_2_28 \
   --constraint "$tmp/constraints.txt" --output-file "$tmp/runtime-client-arm64.lock" \
   deploy/container/runtime-client.in

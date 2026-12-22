@@ -1,35 +1,13 @@
-# Container image of the collector, for a Lambda function with PackageType Image. Build it from the
-# repository root, for one architecture (Lambda does not run multi-architecture images), with your
-# base image:
+# Container image of the collector, for a Lambda function with PackageType Image, built from your
+# own base image. Build it from the repository root, for one architecture:
 #
 #   docker buildx build --platform linux/arm64 --provenance=false --load \
 #     -f deploy/container/Dockerfile --build-arg BASE_IMAGE=<base image> \
 #     -t sfdc-run-events:<version>-arm64 .
 #
-# Targets (--target):
-#   lambda   (default) BASE_IMAGE is an AWS Lambda Python 3.12 base image, or an image built from
-#            one. The image holds what the release zip holds, in the base image's /var/task.
-#   generic  BASE_IMAGE is any other Linux image with Python 3.12 (glibc 2.34 or later). Adds the
-#            AWS Lambda runtime interface client and boto3 (deploy/container/runtime-client.lock),
-#            which an AWS base image already has.
-#
-# Build arguments:
-#   BASE_IMAGE   required: the image the function runs on. There is no default, so a build never
-#                falls back to a public image you did not choose.
-#   BUILD_IMAGE  the image the dependencies are installed in (default: BASE_IMAGE). It needs
-#                Python 3.12 with pip and venv; nothing from it reaches the final image except the
-#                installed files.
-#
-# Both targets end by importing the collector on the final image, so a base image that can't run
-# it (wrong Python, musl instead of glibc, glibc older than 2.34) fails the build.
-#
-# Every package is installed from a lock file with hash checking, as the same prebuilt Linux wheels
-# scripts/build.sh puts in the zip. To use a package mirror instead of PyPI, or pre-downloaded
-# wheels, pass a pip configuration file as a build secret (docs/deployment.md, "Build a container
-# image"):
-#
-#   --secret id=pipconf,src=pip.conf                 pip.conf with index-url = <your mirror>
-#   --build-context wheels=<folder of .whl files>    with no-index = true, find-links = /wheels
+# Targets: lambda (default) for an AWS Lambda Python 3.12 base image or one built from it; generic
+# (--target generic) for any other Linux image with Python 3.12. Build arguments, package mirrors,
+# pre-downloaded wheels and the checks to run: docs/deployment.md, "Build a container image".
 
 # No default: without --build-arg BASE_IMAGE the build stops with
 # "base name (${BUILD_IMAGE}) should not be blank" (or BASE_IMAGE).
@@ -92,16 +70,24 @@ RUN --mount=type=secret,id=pipconf,target=/etc/pip.conf \
       --target /out -r runtime-client.lock; \
     /tools/bin/python tidy.py /out
 
+# The generic image starts Python by an absolute path, found here on the base image's own PATH, so
+# starting the function doesn't depend on the PATH Lambda sets. /tmp: writable whatever the USER.
+FROM ${BASE_IMAGE} AS python-path
+RUN ["python3.12", "-c", "import os, shutil; os.mkdir('/tmp/bin'); os.symlink(shutil.which('python3.12'), '/tmp/bin/python3.12')"]
+
 FROM ${BASE_IMAGE} AS generic
 WORKDIR /var/task
 ENV PYTHONPATH=/var/task
+COPY --from=python-path /tmp/bin/ /opt/sfdc-run-events/bin/
 COPY --from=build-generic /out/ /var/task/
 # Fails the build unless this base image can run the collector. -B: writes no __pycache__.
-RUN ["python3.12", "-B", "-c", "import sys; assert sys.version_info[:2] == (3, 12), sys.version; import awslambdaric.bootstrap, pubsub_api_pb2_grpc, cryptography.hazmat.bindings._rust, app.handler"]
-ENTRYPOINT ["python3.12", "-m", "awslambdaric"]
+RUN ["/opt/sfdc-run-events/bin/python3.12", "-B", "-c", "import sys; assert sys.version_info[:2] == (3, 12), sys.version; import awslambdaric.bootstrap, pubsub_api_pb2_grpc, cryptography.hazmat.bindings._rust, app.handler"]
+ENTRYPOINT ["/opt/sfdc-run-events/bin/python3.12", "-m", "awslambdaric"]
 CMD ["app.handler.handler"]
 
 FROM ${BASE_IMAGE} AS lambda
+# As in AWS's base images; a base image built from one may have changed it.
+WORKDIR /var/task
 COPY --from=build /out/ /var/task/
 # Fails the build unless this base image can run the collector. -B: writes no __pycache__.
 RUN ["python3.12", "-B", "-c", "import sys; assert sys.version_info[:2] == (3, 12), sys.version; import awslambdaric.bootstrap, pubsub_api_pb2_grpc, cryptography.hazmat.bindings._rust, app.handler"]

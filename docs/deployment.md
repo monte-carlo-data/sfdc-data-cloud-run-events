@@ -709,6 +709,13 @@ aws lambda get-function-configuration --function-name mc-sfdc-run-events --query
 openssl dgst -sha256 -binary sfdc-run-events-0.3.1-arm64.zip | base64
 ```
 
+For a function deployed from a [container image](#build-a-container-image), Lambda reports the
+image's digest instead; compare it with the digest `docker push` printed:
+
+```bash
+aws lambda get-function --function-name mc-sfdc-run-events --query Code.ResolvedImageUri --output text
+```
+
 ## Build your own zip
 
 You can build the zip from source instead of using the release, for example to review exactly
@@ -762,18 +769,20 @@ there is no default):
 | Your base image | Build target | What the Dockerfile adds |
 |---|---|---|
 | An AWS Lambda Python 3.12 base image (`public.ecr.aws/lambda/python:3.12`), or an image built from one | `lambda` (the default) | The files of the release zip, with the same content, in `/var/task`, and the command `app.handler.handler` |
-| Any other Linux image with Python 3.12 | `generic` | The same files, plus the AWS Lambda runtime interface client (`awslambdaric`) and `boto3`, pinned with hashes in `deploy/container/runtime-client.lock`; entrypoint `python3.12 -m awslambdaric`, command `app.handler.handler` |
+| Any other Linux image with Python 3.12 | `generic` | The same files, plus the AWS Lambda runtime interface client (`awslambdaric`) and `boto3`, pinned with hashes in `deploy/container/runtime-client.lock`; entrypoint `/opt/sfdc-run-events/bin/python3.12 -m awslambdaric` (a link to your base image's `python3.12`), command `app.handler.handler` |
 
 The `generic` target carries its own `boto3` because the zip relies on the one in Lambda's
 runtime. It is the version the tests run with, which can be newer than the Lambda runtime's.
 
 A base image for the `generic` target needs Linux with glibc 2.34 or later (not Alpine or another
-musl-based image) and Python 3.12 as `python3.12` on the `PATH`. It needs no CA certificates: the
-collector and `boto3` use the certificate bundles of the packages in the image. Any `USER` works:
-the build installs as root, the final image keeps your base image's user, and Lambda runs it as its
-own non-root user on a read-only file system (everything the Dockerfile adds is readable by all
-users). Both targets end by importing the collector on the final image, so a base image that can't
-run it fails the build (for example `ImportError: cannot import name 'cygrpc'` on Alpine).
+musl-based image) and Python 3.12 as `python3.12` on the `PATH` set in the image; the build links
+the entrypoint to it by its full path, so the function doesn't depend on the `PATH` Lambda sets. It
+needs no CA certificates: the collector and `boto3` use the certificate bundles of the packages in
+the image. Any `USER` works: the build installs as root, the final image keeps your base image's
+user, and Lambda runs it as its own non-root user on a read-only file system (everything the
+Dockerfile adds is readable by all users). Both targets end by importing the collector on the final
+image, so a base image that can't run it fails the build (for example `ImportError: cannot import
+name 'cygrpc'` on Alpine).
 
 The packages are installed in `BUILD_IMAGE`, by default the same image as `BASE_IMAGE`. It needs
 Python 3.12 with `pip` and `venv`; if your base image has no `pip`, pass another of your images as
@@ -812,7 +821,7 @@ docker buildx build --platform linux/arm64 --provenance=false --load \
 ```
 
 Without `BASE_IMAGE`, the build stops with `base name (${BUILD_IMAGE}) should not be blank`
-(`BUILD_IMAGE` defaults to `BASE_IMAGE`). A successful build prints three `InvalidDefaultArgInFrom`
+(`BUILD_IMAGE` defaults to `BASE_IMAGE`). A successful build prints four `InvalidDefaultArgInFrom`
 warnings because `BASE_IMAGE` and `BUILD_IMAGE` have no default; they are expected.
 
 For x86_64, use `--platform linux/amd64`. Every package is installed from a lock file with hash
@@ -886,7 +895,8 @@ These run locally and make no AWS calls.
   docker cp "$cid:/usr/local/bin/aws-lambda-rie" rie/ && docker rm "$cid"
   docker run --rm -d --name sfdc-test --platform linux/arm64 -p 9000:8080 "${vars[@]}" \
     -v "$PWD/rie:/aws-lambda:ro" --entrypoint /aws-lambda/aws-lambda-rie \
-    sfdc-run-events:<version>-arm64 python3.12 -m awslambdaric app.handler.handler
+    sfdc-run-events:<version>-arm64 /opt/sfdc-run-events/bin/python3.12 -m awslambdaric \
+    app.handler.handler
 
   # Then, for either:
   curl -s --retry 10 --retry-all-errors --retry-delay 1 \

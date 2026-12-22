@@ -217,3 +217,31 @@ jobs:
               echo "::error::The $target image did not reach app.handler.handler"; exit 1
             fi
           done
+      - name: Offline build from pre-downloaded packages, in another BUILD_IMAGE
+        run: |
+          # As in docs/deployment.md, "Without access to PyPI": download the wheels for the target
+          # architecture, then build with no network, installing in the Lambda base image instead
+          # of the base image. The result must be the generic image built above.
+          m="${{ matrix.machine }}"
+          mkdir wheels
+          docker run --rm -v "$PWD:/repo:ro" -v "$PWD/wheels:/wheels" -e m="$m" "$GENERIC_BASE" sh -c '
+          set -e
+          for lock in /repo/requirements-dev.lock /repo/requirements.lock /repo/deploy/container/runtime-client.lock; do
+            pip download --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary=:all: \
+              --implementation cp --python-version 3.12 \
+              --platform manylinux_2_34_$m --platform manylinux_2_28_$m --platform manylinux2014_$m \
+              --platform any -d /wheels -r $lock
+          done'
+          printf '[global]\nno-index = true\nfind-links = /wheels\n' > "$RUNNER_TEMP/pip.conf"
+          docker buildx build --platform "${{ matrix.platform }}" --provenance=false --load --network none \
+            -f deploy/container/Dockerfile --target generic --build-arg BASE_IMAGE="$GENERIC_BASE" \
+            --build-arg BUILD_IMAGE="$LAMBDA_BASE" --build-context wheels=./wheels \
+            --secret id=pipconf,src="$RUNNER_TEMP/pip.conf" -t image:generic-offline .
+          mkdir generic-offline
+          cid="$(docker create image:generic-offline)"
+          docker cp "$cid:/var/task/." generic-offline/
+          docker rm "$cid" >/dev/null
+          diff -r generic generic-offline
+          for image in image:generic image:generic-offline; do
+            docker image inspect "$image" --format '{{json .Config.Entrypoint}}'
+          done | uniq | awk 'END { if (NR != 1) { print "::error::The entrypoints differ"; exit 1 } }'
