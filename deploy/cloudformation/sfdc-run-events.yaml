@@ -4,6 +4,11 @@ Description: >-
   that reads Salesforce Data Cloud job status events and sends job runs to Monte Carlo.
 
 Metadata:
+  # W1033: cfn-lint checks VpcConfig with the empty default of SubnetIds and SecurityGroupIds, which
+  # the UseVpc condition never lets reach it.
+  cfn-lint:
+    config:
+      ignore_checks: [W1033]
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Package }
@@ -14,6 +19,8 @@ Metadata:
         Parameters: [MonteCarloEtlContainerUuid, MonteCarloIngestEndpoint]
       - Label: { default: Collector }
         Parameters: [FunctionName, ScheduleState, JobRefreshSeconds, TokenCheckAfterSilenceSeconds, TokenCheckIntervalSeconds, StateBucketName, StatePrefix]
+      - Label: { default: Network }
+        Parameters: [SubnetIds, SecurityGroupIds]
       - Label: { default: Logs and alarms }
         Parameters: [CreateLogGroup, LogRetentionDays, PushStalledAlarmSeconds, AlarmSnsTopicArn]
       - Label: { default: Monte Carlo support access }
@@ -128,6 +135,26 @@ Parameters:
     Description: Key prefix for the state objects. Must end with "/".
     AllowedPattern: '^[A-Za-z0-9!_.*()-][A-Za-z0-9!_.*()/-]*/$'
 
+  SubnetIds:
+    Type: String
+    Default: ""
+    Description: >-
+      Comma-separated ids of the subnets to run the function in, to place it in a VPC (for example
+      subnet-0123456789abcdef0,subnet-0fedcba9876543210). The subnets need outbound internet access
+      through a NAT gateway or similar; see "Run it in a VPC" in docs/deployment.md. Leave empty to
+      run the function outside any VPC. Set together with SecurityGroupIds.
+    AllowedPattern: '^(subnet-[0-9a-f]+(,subnet-[0-9a-f]+){0,15})?$'
+    ConstraintDescription: must be empty or up to 16 subnet ids separated by commas, without spaces.
+  SecurityGroupIds:
+    Type: String
+    Default: ""
+    Description: >-
+      Comma-separated ids of the security groups for the function, when SubnetIds is set. They
+      need no inbound rules; outbound they must allow HTTPS (443) and port 7443. Leave empty when
+      SubnetIds is empty.
+    AllowedPattern: '^(sg-[0-9a-f]+(,sg-[0-9a-f]+){0,4})?$'
+    ConstraintDescription: must be empty or up to 5 security group ids separated by commas, without spaces.
+
   CreateLogGroup:
     Type: String
     Default: "true"
@@ -162,6 +189,14 @@ Parameters:
     AllowedPattern: '^[A-Za-z0-9+=,.@_-]{0,64}$'
     ConstraintDescription: must be a role name (the part after the last "/" of the role ARN), or empty.
 
+Rules:
+  SubnetsAndSecurityGroupsTogether:
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref SubnetIds, ""], !Equals [!Ref SecurityGroupIds, ""]]
+          - !And [!Not [!Equals [!Ref SubnetIds, ""]], !Not [!Equals [!Ref SecurityGroupIds, ""]]]
+        AssertDescription: SubnetIds and SecurityGroupIds must both be set (to run in a VPC) or both be empty.
+
 Conditions:
   DefaultPackageKey: !Equals [!Ref PackageS3Key, ""]
   UseSecretsKmsKey: !Not [!Equals [!Ref SecretsKmsKeyArn, ""]]
@@ -169,6 +204,7 @@ Conditions:
   CreateLogGroupCond: !Equals [!Ref CreateLogGroup, "true"]
   NotifyAlarms: !Not [!Equals [!Ref AlarmSnsTopicArn, ""]]
   GrantAgentLogRead: !Not [!Equals [!Ref MonteCarloAgentRoleName, ""]]
+  UseVpc: !Not [!Equals [!Ref SubnetIds, ""]]
 
 Resources:
   StateBucket:
@@ -283,6 +319,24 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/montecarlo/sfdc-run-events:*"
+              # Only in a VPC: Lambda uses the function's role to create and remove its network
+              # interfaces in the subnets. The same EC2 actions as the AWS managed policy
+              # AWSLambdaVPCAccessExecutionRole; EC2 doesn't let them be limited to given subnets
+              # for Lambda. In the role itself, not a separate policy, so they exist before the
+              # function is created and are removed only after it is deleted.
+              - !If
+                - UseVpc
+                - Sid: VpcNetworkInterfaces
+                  Effect: Allow
+                  Action:
+                    - ec2:CreateNetworkInterface
+                    - ec2:DescribeNetworkInterfaces
+                    - ec2:DescribeSubnets
+                    - ec2:DeleteNetworkInterface
+                    - ec2:AssignPrivateIpAddresses
+                    - ec2:UnassignPrivateIpAddresses
+                  Resource: "*"
+                - !Ref AWS::NoValue
 
   # Read-only access to the collector's logs for the Monte Carlo agent's role, so support can read
   # them through the agent. The agent looks for the group in its own account and region.
@@ -331,6 +385,11 @@ Resources:
       LoggingConfig:
         LogGroup: !If [CreateLogGroupCond, !Ref LogGroup, /montecarlo/sfdc-run-events]
         LogFormat: Text
+      VpcConfig: !If
+        - UseVpc
+        - SubnetIds: !Split [",", !Ref SubnetIds]
+          SecurityGroupIds: !Split [",", !Ref SecurityGroupIds]
+        - !Ref AWS::NoValue
       Environment:
         Variables:
           SFDC_SECRET_ARN: !Ref SalesforceSecretArn

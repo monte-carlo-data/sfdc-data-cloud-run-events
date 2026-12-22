@@ -92,6 +92,63 @@ run "defaults" {
     condition     = length(aws_iam_role_policy.agent_logs) == 0
     error_message = "no agent role given: nothing may be granted"
   }
+  assert {
+    condition     = length(aws_lambda_function.this.vpc_config) == 0
+    error_message = "without subnets the function must run outside any VPC"
+  }
+  assert {
+    condition     = length([for st in data.aws_iam_policy_document.function.statement : st if st.sid == "VpcNetworkInterfaces"]) == 0
+    error_message = "without subnets the role must not get EC2 network interface permissions"
+  }
+}
+
+run "in_a_vpc" {
+  command = plan
+
+  variables {
+    subnet_ids         = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+    security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = aws_lambda_function.this.vpc_config[0].subnet_ids == toset(["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]) && aws_lambda_function.this.vpc_config[0].security_group_ids == toset(["sg-0123456789abcdef0"])
+    error_message = "the function must run in the given subnets and security groups"
+  }
+  assert {
+    condition     = length([for st in data.aws_iam_policy_document.function.statement : st if st.sid == "VpcNetworkInterfaces" && contains(st.actions, "ec2:CreateNetworkInterface") && contains(st.actions, "ec2:DeleteNetworkInterface")]) == 1
+    error_message = "in a VPC the role must be able to create and delete the function's network interfaces"
+  }
+}
+
+run "subnets_without_security_groups_are_refused" {
+  command = plan
+
+  variables {
+    subnet_ids = ["subnet-0123456789abcdef0"]
+  }
+
+  expect_failures = [aws_lambda_function.this]
+}
+
+run "security_groups_without_subnets_are_refused" {
+  command = plan
+
+  variables {
+    security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  expect_failures = [aws_lambda_function.this]
+}
+
+run "subnet_arn_is_refused" {
+  command = plan
+
+  variables {
+    subnet_ids         = ["arn:aws:ec2:us-east-1:111122223333:subnet/subnet-0123456789abcdef0"]
+    security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  expect_failures = [var.subnet_ids]
 }
 
 run "agent_role_can_read_logs" {
