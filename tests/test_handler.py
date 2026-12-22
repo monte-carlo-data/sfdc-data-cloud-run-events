@@ -2245,9 +2245,9 @@ def test_a_re_read_stopped_by_the_read_budget_says_it_continues(caplog):
     w = World(jobs=JOBS)
     last = _quiet_channel_with_retained_history(w, n=150)
     w.org.rejected_replay_ids.add(rid_bytes(last))
-    w.cfg.read_budget_seconds = 1.0
-    w.org.batch_gap[DS_TOPIC] = 3.0  # the second batch comes after the budget
-    w.cfg.quiet_seconds = 5.0  # and the pause before it is not taken for the channel's end
+    w.cfg.read_budget_seconds = 2.0
+    w.org.batch_gap[DS_TOPIC] = 60.0  # the second batch never comes within the run (the stop ends the wait)
+    w.cfg.quiet_seconds = 30.0  # and the pause before it is not taken for the channel's end
     with caplog.at_level(logging.INFO):
         summary = w.invoke()
     assert summary["read"] == "budget"
@@ -2255,6 +2255,12 @@ def test_a_re_read_stopped_by_the_read_budget_says_it_continues(caplog):
     assert len(lines) == 1 and lines[0].reread_events == 100 and lines[0].complete is False
     assert "continues" in lines[0].getMessage()
     assert _summary_counters(caplog)["replay"]["reread_events"] == 100
+    # The rest of the re-read is not counted: the count is a lower bound (documented).
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert replay_of(w, "data_stream") == last
+    assert not _reread_lines(caplog) and not _summary_counters(caplog)["replay"]
 
 
 def _read_at(world: World, channel: str) -> float | None:
