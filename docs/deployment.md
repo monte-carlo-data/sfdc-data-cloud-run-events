@@ -447,7 +447,7 @@ A function in a VPC gets no public IP address, so the VPC must give these subnet
 
 Salesforce and Monte Carlo are reached over the internet, so the subnets need a NAT gateway or
 another route to the internet even with VPC endpoints. The table has no row for CloudWatch Logs:
-the function's code doesn't call it; Lambda collects what the function prints and delivers it.
+Lambda delivers the function's logs itself, outside your VPC, so they need no route.
 
 - **Subnets:** private subnets whose route table sends `0.0.0.0/0` to a NAT gateway. A public
   subnet with only an internet gateway doesn't work: the function has no public IP there. Pick
@@ -474,10 +474,13 @@ destination fails with a connection error or a timeout instead of an invocation 
 status `ok`.
 
 **Leaving the VPC or removing the deployment.** To take the function out of the VPC, deploy again
-with both values empty. Lambda deletes the function's network interfaces afterwards, which can take
-up to 20 minutes, and it uses the function's role to do it. Both tools remove the role's EC2
-permissions in the same update or deletion, before Lambda is done, so network interfaces can be
-left behind. They block deleting the subnets or security groups they use. To find them, look in
+with both values empty. Lambda then deletes the function's network interfaces, which can take up to
+20 minutes, and it uses the function's role to do it. Both tools remove the role's EC2 permissions
+in that same update, before Lambda is done, so the interfaces are left behind; `terraform destroy`
+does the same, as it deletes the role seconds after the function. Deleting a CloudFormation stack
+is different: CloudFormation waits, up to about 20 minutes, until the interfaces are deleted
+before it deletes the role, if you can call `ec2:DescribeNetworkInterfaces`. Interfaces left behind
+block deleting the subnets or security groups they use. To find them, look in
 the EC2 console under Network interfaces, or run this with the function's subnet ids (or use
 `Name=group-id,Values=sg-...` with its security groups):
 
@@ -492,8 +495,7 @@ While Lambda still manages an interface its type is `lambda` and it can't be del
 interface Lambda has left behind has the type `interface`; delete it with
 `aws ec2 delete-network-interface --network-interface-id eni-...`. If the command returns nothing,
 wait 20 minutes and run it again. An interface that another function with the same subnets and
-security groups still uses is kept. When you delete a CloudFormation stack, CloudFormation itself
-waits for the interfaces to be deleted if you can call `ec2:DescribeNetworkInterfaces`.
+security groups still uses is kept.
 
 ## Write your own infrastructure code
 
@@ -754,10 +756,11 @@ if it holds objects. So choose first:
 - **Remove everything:** delete every object version in the bucket (it is versioned, so deleting
   the current objects is not enough), then `terraform destroy`.
 
-**In a VPC**, with either tool, Lambda deletes the function's network interfaces up to 20 minutes
-after the function is deleted, and the role's EC2 permissions can be gone before it is done, leaving
-interfaces behind. Until they are deleted, the subnets and security groups they use can't be
-deleted. See [Leaving the VPC or removing the deployment](#run-it-in-a-vpc) to find and delete them.
+**In a VPC**, deleting the CloudFormation stack takes up to about 20 minutes longer: CloudFormation
+waits until Lambda has deleted the function's network interfaces. `terraform destroy` doesn't wait
+and deletes the role seconds after the function, so the interfaces are left behind; until they are
+deleted, the subnets and security groups they use can't be deleted. See
+[Leaving the VPC or removing the deployment](#run-it-in-a-vpc) to find and delete them.
 
 ## Salesforce API and event usage
 
