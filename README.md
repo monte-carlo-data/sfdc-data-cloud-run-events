@@ -97,9 +97,11 @@ Build and check the zips:
 
 ```bash
 scripts/build.sh                                   # dist/sfdc-run-events-0.0.0-dev-{arm64,x86_64}.zip
-scripts/build.sh --version 1.2.3 arm64             # as a release would build it
-scripts/smoke_test.sh dist/sfdc-run-events-*-arm64.zip
+scripts/smoke_test.sh dist/sfdc-run-events-0.0.0-dev-arm64.zip
 ```
+
+`scripts/build.sh --version <version>` builds as a release of that version would (the release
+workflow passes the tag's version).
 
 Deployment templates:
 
@@ -136,7 +138,16 @@ which:
    notice.
 
 It takes about ten minutes. Pushing a bare tag `vX.Y.Z` also works: the workflow then creates the
-release, as a draft with generated notes, and publishes it once its files are attached.
+release, as a draft with generated notes, and publishes it once its files are attached. If a draft
+release for that tag already exists (saved earlier from the UI), the workflow attaches the files to
+that draft and publishes it.
+
+Only a new tag starts the workflow, and the workflow only runs on a tag that is on `main` (it fails
+otherwise). A release created for a tag that **already exists** builds nothing: for example
+re-creating a release after deleting only the release, or creating the release by hand after a
+bare-tag run failed. Its page then has no files and no notice. Either re-run the tag's original
+workflow run (Actions > Release, the run for that tag, **Re-run all jobs**), which attaches the files
+to the release now there, or delete the tag as well and publish again so the tag is new.
 
 **What the notes must say.** Anything that changes what a customer has to do: a new required input
 or setting, a changed default, a removed input. When a release needs the module or template of the
@@ -152,9 +163,9 @@ on it soon:
 - A transient failure (a runner, a download, PyPI): **Re-run failed jobs** on the workflow run.
   A re-run never replaces a file already attached (it stops if a rebuilt file differs) and removes
   the warning when it succeeds.
-- A failure in the code at the tag: the tag can't be fixed in place. Delete the release and its tag
-  (Releases > the release > Delete, then `git push --delete origin v<version>`), merge the fix, and
-  publish a new release. Reuse the version only if nobody can have deployed it (it never had files);
+- A failure in the code at the tag (or a tag not on `main`): the tag can't be fixed in place.
+  Delete the release and its tag (Releases > the release > Delete, then
+  `git push --delete origin v<version>`), merge the fix, and publish a new release. Reuse the version only if nobody can have deployed it (it never had files);
   otherwise take the next one.
 
 **Without releasing**, run the workflow by hand: Actions > Release > Run workflow, on any branch,

@@ -261,6 +261,19 @@ run "release_download" {
   }
 }
 
+# package_version has no default (scripts/check_versions.py fails if one comes back). Leaving it out
+# is a "No value for required variable" error before any run, which a test can't expect; null, the
+# closest a run can get, must be refused too.
+run "package_version_null_is_refused" {
+  command = plan
+
+  variables {
+    package_version = null
+  }
+
+  expect_failures = [var.package_version]
+}
+
 run "package_version_with_a_v_is_refused" {
   command = plan
 

@@ -13,11 +13,15 @@ zips and into the template it attaches to the release.
     python3 scripts/release_version.py notes <body.md> building|failed|done [<file.sha256> ...]
                                                                        release notes with a status
                                                                        notice and the checksums
+    python3 scripts/release_version.py complete v1.2.3 <release.json>  exit 0 if the release (gh
+                                                                       release view --json assets,body)
+                                                                       has all its files
 
 Standard library only: the container build runs `stamp` with the build image's Python.
 """
 
 import ast
+import json
 import re
 import sys
 import zipfile
@@ -27,11 +31,12 @@ from pathlib import Path
 DEV_VERSION = "0.0.0-dev"
 
 # A release tag: v and three numbers, no leading zeros, nothing after.
-TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # Any version a build accepts: the pattern of the template's PackageVersion and the module's
 # package_version, so a build's version can always be deployed. It also keeps the version safe in a
 # file name and a Python string literal.
-VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?")
+# [0-9], not \\d: \\d also matches other scripts' digits, such as ٣.
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?")
 
 _ASSIGNMENT = re.compile(r'^__version__ = "[^"\n]*"$', re.MULTILINE)
 # The PackageVersion parameter of the template: its header line and its indented lines.
@@ -145,8 +150,25 @@ STATUS = {
 }
 
 
-def _without(body: str, start: str, end: str) -> str:
-    return re.sub(rf"\n*{re.escape(start)}.*?{re.escape(end)}\n*", "\n\n", body, flags=re.DOTALL).strip()
+def _without_blocks(body: str, start: str, end: str) -> str:
+    return re.sub(rf"\n*{re.escape(start)}.*?{re.escape(end)}\n*", "\n\n", body, flags=re.DOTALL)
+
+
+def _strip_status(body: str) -> str:
+    """The body without status notices. A marker left without its pair (the other one deleted by
+    hand) goes too, with the block quote next to it, so notices never stack."""
+    body = _without_blocks(body, STATUS_START, STATUS_END)
+    body = re.sub(rf"\n*{re.escape(STATUS_START)}(?:\n>[^\n]*)*\n*", "\n\n", body)
+    body = re.sub(rf"(?:^|\n)(?:>[^\n]*\n)*{re.escape(STATUS_END)}\n*", "\n\n", body)
+    return body.strip()
+
+
+def _strip_files(body: str) -> str:
+    """The body without the files block. It is always last, so a start marker left without its end
+    takes the rest of the body with it; an end marker left alone is dropped."""
+    body = _without_blocks(body, FILES_START, FILES_END)
+    body = body.split(FILES_START, 1)[0]
+    return body.replace(FILES_END, "").strip()
 
 
 def release_notes(body: str, status: str, checksums: list[str]) -> str:
@@ -157,12 +179,12 @@ def release_notes(body: str, status: str, checksums: list[str]) -> str:
     """
     if status not in STATUS:
         raise ReleaseError(f"unknown status {status!r}")
-    body = _without(body.replace("\r\n", "\n"), STATUS_START, STATUS_END)
+    body = _strip_status(body.replace("\r\n", "\n"))
     parts = []
     if STATUS[status]:
         parts.append(f"{STATUS_START}\n{STATUS[status]}\n{STATUS_END}")
     if checksums:
-        body = _without(body, FILES_START, FILES_END)
+        body = _strip_files(body)
     if body:
         parts.append(body)
     if checksums:
@@ -174,6 +196,22 @@ def release_notes(body: str, status: str, checksums: list[str]) -> str:
             f"```\n{lines}\n```\n{FILES_END}"
         )
     return "\n\n".join(parts) + "\n"
+
+
+def release_files(version: str) -> set[str]:
+    """The files the workflow attaches to a release of that version."""
+    zips = {f"sfdc-run-events-{version}-{arch}.zip" for arch in ("arm64", "x86_64")}
+    return zips | {f"{z}.sha256" for z in zips} | {"sfdc-run-events.yaml", "sfdc-run-events.yaml.sha256"}
+
+
+def release_complete(tag: str, asset_names: list[str], body: str) -> bool:
+    """Whether a release already has every file and its checksums in the notes: a failed re-run of a
+    release that had succeeded must not mark it as failed."""
+    try:
+        expected = release_files(version_from_tag(tag))
+    except ReleaseError:
+        return False
+    return expected <= set(asset_names) and FILES_START in body and FILES_END in body
 
 
 def main(argv: list[str]) -> int:
@@ -194,6 +232,10 @@ def main(argv: list[str]) -> int:
         elif command == "check-template" and len(args) == 2:
             check_template(Path(args[0]).read_text(), args[1])
             print(f"{args[0]}: PackageVersion defaults to {args[1]}")
+        elif command == "complete" and len(args) == 2:
+            release = json.loads(Path(args[1]).read_text())
+            names = [a["name"] for a in release.get("assets") or []]
+            return 0 if release_complete(args[0], names, release.get("body") or "") else 1
         elif command == "notes" and len(args) >= 2:
             checksums = [line for f in args[2:] for line in Path(f).read_text().splitlines()]
             sys.stdout.write(release_notes(Path(args[0]).read_text(), args[1], checksums))

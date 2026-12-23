@@ -2,6 +2,7 @@
 scripts/check_versions.py (no release pinned in the repository)."""
 
 import io
+import json
 import subprocess
 import sys
 import zipfile
@@ -28,7 +29,19 @@ def test_version_from_a_release_tag(tag, version):
 
 @pytest.mark.parametrize(
     "tag",
-    ["1.2.3", "v1.2", "v1.2.3.4", "v1.2.3-rc1", "v1.2.3+build", "V1.2.3", "v01.2.3", "v1.2.3 ", "release-1.2.3", "v"],
+    [
+        "1.2.3",
+        "v1.2",
+        "v1.2.3.4",
+        "v1.2.3-rc1",
+        "v1.2.3+build",
+        "V1.2.3",
+        "v01.2.3",
+        "v1.2.3 ",
+        "release-1.2.3",
+        "v",
+        "v1.2.1\u0663",
+    ],
 )
 def test_other_tags_are_refused(tag):
     with pytest.raises(rv.ReleaseError, match="not vX.Y.Z"):
@@ -50,7 +63,7 @@ def test_stamp_changes_only_the_version():
     assert rv.stamp(source, rv.DEV_VERSION) == source
 
 
-@pytest.mark.parametrize("version", ["v1.2.3", "1.2", '1.2.3"; import os; "', "1.2.3\n", ""])
+@pytest.mark.parametrize("version", ["v1.2.3", "1.2", '1.2.3"; import os; "', "1.2.3\n", "", "1.2.\u0663"])
 def test_stamp_refuses_a_bad_version(version):
     with pytest.raises(rv.ReleaseError):
         rv.stamp('__version__ = "0.0.0-dev"\n', version)
@@ -133,6 +146,34 @@ def test_notes_keep_the_text_and_replace_their_own_blocks():
     assert rv.release_notes(failed, "done", sums) == done
 
 
+@pytest.mark.parametrize("drop", [rv.STATUS_START, rv.STATUS_END], ids=["start deleted", "end deleted"])
+def test_a_notice_with_a_marker_deleted_by_hand_is_still_replaced(drop):
+    edited = rv.release_notes(GENERATED, "building", []).replace(drop, "")
+
+    out = rv.release_notes(edited, "failed", [])
+
+    assert "[!NOTE]" not in out and "being built" not in out
+    assert out.count("[!WARNING]") == 1
+    assert "* Something by @someone" in out
+    assert rv.release_notes(out, "done", []) == rv.release_notes(GENERATED, "done", [])
+
+
+def test_files_block_with_its_end_deleted_by_hand_is_replaced():
+    done = rv.release_notes(GENERATED, "done", ["abc  x.zip"])
+    assert rv.release_notes(done.replace(rv.FILES_END, ""), "done", ["abc  x.zip"]) == done
+
+
+def test_release_complete():
+    files = sorted(rv.release_files("1.2.3"))
+    assert len(files) == 6
+    body = rv.release_notes(GENERATED, "done", ["abc  x.zip"])
+    assert rv.release_complete("v1.2.3", [*files, "extra.txt"], body)
+    assert not rv.release_complete("v1.2.3", files[1:], body)
+    assert not rv.release_complete("v1.2.3", files, GENERATED)  # checksums not in the notes yet
+    assert not rv.release_complete("v1.2.4", files, body)
+    assert not rv.release_complete("not-a-tag", files, body)
+
+
 def test_notes_for_an_empty_body():
     assert rv.release_notes("", "done", ["abc  x.zip"]).startswith(rv.FILES_START)
     with pytest.raises(rv.ReleaseError):
@@ -158,6 +199,7 @@ PINS = [
     f"curl -fLO $BASE/sfdc-run-events-{V}-arm64.zip",
     f"docker tag sfdc-run-events:{V}-arm64 repo",
     f"--build-arg SFDC_RUN_EVENTS_VERSION={V}",
+    f"scripts/build.sh --version {V} arm64",
     f"https://github.com/o/r/releases/download/v{V}/x.zip",
     f'source = "github.com/o/r//deploy/terraform?ref=v{V}"',
     f"git checkout v{V}",
@@ -231,6 +273,13 @@ def test_command_line(tmp_path):
     assert rv.module_version(init.read_text()) == "1.2.3"
     z = _zip(tmp_path / "sfdc-run-events-1.2.3-arm64.zip", "1.2.3")
     assert run("check-zip", str(z), "1.2.3").returncode == 0
+
+    release = tmp_path / "release.json"
+    names = [{"name": n} for n in rv.release_files("1.2.3")]
+    release.write_text(json.dumps({"assets": names, "body": rv.release_notes("", "done", ["abc  x.zip"])}))
+    assert run("complete", "v1.2.3", str(release)).returncode == 0
+    release.write_text(json.dumps({"assets": names[:5], "body": None}))
+    assert run("complete", "v1.2.3", str(release)).returncode == 1
 
     check = subprocess.run([sys.executable, str(ROOT / "scripts/check_versions.py")], capture_output=True, text=True)
     assert check.returncode == 0, check.stderr

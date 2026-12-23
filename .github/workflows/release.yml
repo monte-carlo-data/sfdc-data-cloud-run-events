@@ -35,6 +35,7 @@ jobs:
     name: Mark the release as being built
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -65,13 +66,24 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A release needs main's history to check that the tag is on main.
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: The tag is on main
+        if: github.event_name == 'push'
+        run: |
+          # The UI lets a release target any branch; only main is released.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Delete the release and the tag, and publish again with main as the target."
+            exit 1
+          fi
       - name: Version from the tag, repository is public
         env:
           EVENT: ${{ github.event_name }}
@@ -107,11 +119,40 @@ jobs:
           name: zip-${{ matrix.arch }}
           path: dist/
           retention-days: 7
+          # A re-run replaces the artifact of the earlier attempt.
+          overwrite: true
+
+  lint-template:
+    name: Lint the release template
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Apart from the jobs that make the release's files: cfn-lint's own dependencies aren't
+    # hash-locked, so it never shares a workspace or an artifact with the zips or the template that
+    # are attached. It lints a copy rendered the same way.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+      - name: Render and lint
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="v$INPUT_VERSION"; fi
+          version="$(python3 scripts/release_version.py tag "$TAG")"
+          python3 scripts/release_version.py render-template \
+            deploy/cloudformation/sfdc-run-events.yaml "$RUNNER_TEMP/sfdc-run-events.yaml" "$version"
+          uvx cfn-lint==1.60.1 "$RUNNER_TEMP/sfdc-run-events.yaml"
 
   assets:
     name: Template and checks
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,9 +162,6 @@ jobs:
           pattern: zip-*
           path: dist
           merge-multiple: true
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.9"
       - name: Render the template for the version
         env:
           EVENT: ${{ github.event_name }}
@@ -138,7 +176,6 @@ jobs:
             deploy/cloudformation/sfdc-run-events.yaml dist/sfdc-run-events.yaml "$version"
           python3 scripts/release_version.py check-template dist/sfdc-run-events.yaml "$version"
           diff deploy/cloudformation/sfdc-run-events.yaml dist/sfdc-run-events.yaml || true
-          uvx cfn-lint==1.60.1 dist/sfdc-run-events.yaml
           # Both zips, and only those, for this version; their SHA-256 files match.
           python3 scripts/release_version.py check-zip dist/*.zip "$version"
           test "$(find dist -name '*.zip' | wc -l)" -eq 2
@@ -149,12 +186,14 @@ jobs:
           name: release-assets
           path: dist/
           retention-days: 7
+          overwrite: true
 
   publish:
     name: Attach to the release
     if: github.event_name == 'push'
-    needs: [announce, assets]
+    needs: [announce, lint-template, assets]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write
@@ -190,7 +229,7 @@ jobs:
           mkdir -p published
           for f in "${files[@]}"; do
             name="$(basename "$f")"
-            if ! grep -qx "$name" <<<"$existing"; then
+            if ! grep -qxF "$name" <<<"$existing"; then
               gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$f"
             else
               gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir published
@@ -216,8 +255,9 @@ jobs:
   failed:
     name: Mark the release as failed
     if: (failure() || cancelled()) && github.event_name == 'push'
-    needs: [announce, build, assets, publish]
+    needs: [announce, build, lint-template, assets, publish]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -231,14 +271,13 @@ jobs:
         run: |
           # A draft (or no release) is invisible to customers; a published one gets a warning that
           # stays until a re-run succeeds. The failed run itself is what the publisher sees.
-          info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets 2>/dev/null)" || exit 0
-          if [ "$(jq -r '.isDraft' <<<"$info")" = "true" ]; then exit 0; fi
-          # A release that already has all six files and its checksums in the notes (a failed re-run
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets > release.json 2>/dev/null || exit 0
+          if [ "$(jq -r '.isDraft' release.json)" = "true" ]; then exit 0; fi
+          # A release that already has all its files and its checksums in the notes (a failed re-run
           # of a release that had succeeded) is complete: leave it as it is.
-          files="$(jq '[.assets[].name | select(test("^sfdc-run-events(-.+-(arm64|x86_64)\\.zip|\\.yaml)(\\.sha256)?$"))] | length' <<<"$info")"
-          if [ "$files" -eq 6 ] && grep -q 'release-workflow-files -->' <<<"$(jq -r '.body // ""' <<<"$info")"; then
+          if python3 scripts/release_version.py complete "$TAG" release.json; then
             echo "The release already has all its files; not marking it as failed."; exit 0
           fi
-          jq -r '.body // ""' <<<"$info" > body.md
+          jq -r '.body // ""' release.json > body.md
           python3 scripts/release_version.py notes body.md failed > notes.md
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

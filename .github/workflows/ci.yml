@@ -173,6 +173,23 @@ jobs:
             echo "::error::The generic image adds other files than the runtime client and boto3"
             echo "added:    $added"; echo "expected: $expected"; exit 1
           fi
+      - name: SFDC_RUN_EVENTS_VERSION changes only the version
+        run: |
+          docker buildx build --platform "${{ matrix.platform }}" --provenance=false --load \
+            -f deploy/container/Dockerfile --build-arg BASE_IMAGE="$LAMBDA_BASE" \
+            --build-arg SFDC_RUN_EVENTS_VERSION=1.2.3 -t image:lambda-versioned .
+          mkdir versioned
+          cid="$(docker create image:lambda-versioned)"
+          docker cp "$cid:/var/task/." versioned/
+          docker rm "$cid" >/dev/null
+          # Same files as the zip, except app/__init__.py, which says 1.2.3.
+          changed="$(diff -rq zip versioned || true)"
+          if [ "$changed" != "Files zip/app/__init__.py and versioned/app/__init__.py differ" ]; then
+            echo "::error::Unexpected differences: $changed"; exit 1
+          fi
+          cp zip/app/__init__.py "$RUNNER_TEMP/init.py"
+          python3 scripts/release_version.py stamp "$RUNNER_TEMP/init.py" 1.2.3
+          diff "$RUNNER_TEMP/init.py" versioned/app/__init__.py
       - name: Import every module, as a non-root user on a read-only file system
         run: |
           for target in lambda generic; do

@@ -37,6 +37,7 @@ PIN_PATTERNS = [
     rf"\bpackage_version\s*=\s*\"{V}\"",
     rf"\bPackageVersion=\"?{V}",
     rf"\b(?:SFDC_RUN_EVENTS_)?VERSION=\"?{V}",  # also the container build argument
+    rf"--version[= ]\"?{V}",  # scripts/build.sh
 ]
 # This checker and its tests hold pin-shaped text on purpose.
 NOT_SCANNED = {"scripts/check_versions.py", "tests/test_release_version.py"}
