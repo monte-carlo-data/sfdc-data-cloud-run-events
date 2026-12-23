@@ -9,7 +9,7 @@ and that no tracked file pins a release in a deploy command, an example or a tes
 zip or image name, a module ref, a version variable or a checkout of a release tag. Docs write
 <version> instead. Prose about past releases ("0.4.0 and later") is not a pin and stays.
 
-Tests use the made-up version TEST_VERSION, which is allowed under tests/ only. CI runs this on
+Tests use the made-up version TEST_VERSION, which is allowed only in TEST_DIRS. CI runs this on
 every change.
 """
 
@@ -41,7 +41,8 @@ PIN_PATTERNS = [
 ]
 # This checker and its tests hold pin-shaped text on purpose.
 NOT_SCANNED = {"scripts/check_versions.py", "tests/test_release_version.py"}
-TEST_DIRS = ("tests/", "deploy/terraform/tests/")
+# Where TEST_VERSION may appear: the tests, and CI, which builds a test image with it.
+TEST_DIRS = ("tests/", "deploy/terraform/tests/", ".github/workflows/ci.yml")
 
 
 def tracked_files() -> list[str]:
