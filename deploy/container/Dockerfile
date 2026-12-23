@@ -3,7 +3,11 @@
 #
 #   docker buildx build --platform linux/arm64 --provenance=false --load \
 #     -f deploy/container/Dockerfile --build-arg BASE_IMAGE=<base image> \
-#     -t sfdc-run-events:<version>-arm64 .
+#     --build-arg SFDC_RUN_EVENTS_VERSION=<version> -t sfdc-run-events:<version>-arm64 .
+#
+# SFDC_RUN_EVENTS_VERSION, the release checked out (1.2.3 for the tag v1.2.3), is written into
+# app/__init__.py as in the release zip. Without it the image reports the development version from
+# the repository.
 #
 # Targets: lambda (default) for an AWS Lambda Python 3.12 base image or one built from it; generic
 # (--target generic) for any other Linux image with Python 3.12. Build arguments, package mirrors,
@@ -52,7 +56,14 @@ RUN --mount=type=secret,id=pipconf,target=/etc/pip.conf \
       proto/pubsub_api.proto
 COPY app/ /out/app/
 COPY LICENSE NOTICE /out/
-RUN /tools/bin/python tidy.py /out
+COPY scripts/release_version.py ./
+# Not VERSION: an ENV of the same name in the build image would override the argument.
+ARG SFDC_RUN_EVENTS_VERSION
+RUN set -eu; \
+    if [ -n "${SFDC_RUN_EVENTS_VERSION:-}" ]; then \
+      /tools/bin/python release_version.py stamp /out/app/__init__.py "$SFDC_RUN_EVENTS_VERSION"; \
+    fi; \
+    /tools/bin/python tidy.py /out
 
 # The runtime interface client and boto3, for the generic target only.
 FROM build AS build-generic

@@ -1,69 +1,105 @@
-"""Fails when a release pin in the templates, Terraform module, example, tests or docs differs from
-app.__version__ (and, with --tag, when the tag isn't v<version>).
+"""Fails when the repository pins a release version.
 
-    python3 scripts/check_versions.py [--tag v1.2.3]
+    python3 scripts/check_versions.py
 
-CI runs it on every change, so a version bump can't leave a pin behind; the release workflow runs
-it with the tag being released.
+A release takes its version from its tag (scripts/release_version.py), so nothing in the repository
+is edited per release. This checks that app.__version__ is the development placeholder, that the
+CloudFormation template's PackageVersion and the Terraform module's package_version have no default,
+and that no tracked file pins a release in a deploy command, an example or a test: a download URL, a
+zip or image name, a module ref, a version variable or a checkout of a release tag. Docs write
+<version> instead. Prose about past releases ("0.4.0 and later") is not a pin and stays.
+
+Tests use the made-up version TEST_VERSION, which is allowed only in TEST_DIRS. CI runs this on
+every change.
 """
 
-import argparse
-import ast
 import re
+import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_version import DEV_VERSION, ReleaseError, module_version, template_default  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
-V = r"(\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?)"
+TEST_VERSION = "1.2.3"
+TEMPLATE = "deploy/cloudformation/sfdc-run-events.yaml"
+VARIABLES = "deploy/terraform/variables.tf"
+V = r"(\d+\.\d+\.\d+(?:[-.][0-9A-Za-z]+)*)"
 
-# (file, pattern capturing a pinned version, how many matches there must be at least)
-PINS = [
-    ("deploy/cloudformation/sfdc-run-events.yaml", rf"^  PackageVersion:\n(?:    .*\n)*?    Default: {V}$", 1),
-    ("deploy/terraform/variables.tf", rf'^variable "package_version" {{\n(?:  .*\n)*?  default += "{V}"$', 1),
-    ("deploy/terraform/examples/basic/main.tf", rf"ref=v{V}\"", 1),
-    ("deploy/terraform/examples/basic/main.tf", rf'package_version = "{V}"', 1),
-    ("deploy/terraform/examples/basic/main.tf", rf"sfdc-run-events-{V}-", 1),
-    ("deploy/terraform/tests/module.tftest.hcl", rf"/download/v{V}/sfdc-run-events-{V}-", 1),
-    ("docs/deployment.md", rf"sfdc-run-events-{V}-", 1),
-    ("docs/deployment.md", rf"ref=v{V}\"", 1),
-    ("docs/deployment.md", rf'package_version = "{V}"', 1),
-    ("docs/deployment.md", rf"^VERSION={V}$", 1),
-    ("docs/deployment.md", rf"git checkout v{V}$", 1),
+# What a pinned release looks like, wherever it is.
+PIN_PATTERNS = [
+    rf"sfdc-run-events-{V}-",  # a zip or its .sha256
+    rf"sfdc-run-events:{V}-(?:arm64|x86_64)\b",  # an image tag
+    rf"releases/download/v{V}",
+    rf"[?&]ref=v{V}",
+    rf"\bgit checkout v{V}",
+    rf"\bpackage_version\s*=\s*\"{V}\"",
+    rf"\bPackageVersion=\"?{V}",
+    rf"\b(?:SFDC_RUN_EVENTS_)?VERSION=\"?{V}",  # also the container build argument
+    rf"--version[= ]\"?{V}",  # scripts/build.sh
 ]
+# This checker and its tests hold pin-shaped text on purpose.
+NOT_SCANNED = {"scripts/check_versions.py", "tests/test_release_version.py"}
+# Where TEST_VERSION may appear: the tests, and CI, which builds a test image with it.
+TEST_DIRS = ("tests/", "deploy/terraform/tests/", ".github/workflows/ci.yml")
 
 
-def app_version() -> str:
-    tree = ast.parse((ROOT / "app/__init__.py").read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets):
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                return node.value.value
-            raise SystemExit("error: __version__ in app/__init__.py must be a string literal")
-    raise SystemExit("error: app/__init__.py has no __version__")
+def tracked_files() -> list[str]:
+    out = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], check=True, capture_output=True).stdout
+    return [p for p in out.decode().split("\0") if p]
+
+
+def pins(path: str, text: str) -> list[str]:
+    """Pinned releases in one file, as "path:line: text"."""
+    found = []
+    for pattern in PIN_PATTERNS:
+        for m in re.finditer(pattern, text):
+            if m.group(1) == DEV_VERSION or (m.group(1) == TEST_VERSION and path.startswith(TEST_DIRS)):
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            found.append(f"{path}:{line}: pins release {m.group(1)} ({m.group(0)!r}); write <version> instead")
+    return found
+
+
+def terraform_default(variables: str) -> bool:
+    block = re.search(r'^variable "package_version" \{\n(.*?)^\}', variables, re.MULTILINE | re.DOTALL)
+    if block is None:
+        raise ReleaseError(f'{VARIABLES} has no variable "package_version"')
+    return re.search(r"^  default\s*=", block.group(1), re.MULTILINE) is not None
+
+
+def check(root: Path, files: list[str]) -> list[str]:
+    errors = []
+    version = module_version((root / "app/__init__.py").read_text())
+    if version != DEV_VERSION:
+        errors.append(
+            f"app/__init__.py: __version__ is {version!r}; keep {DEV_VERSION!r} (releases set it from the tag)"
+        )
+    if template_default((root / TEMPLATE).read_text()) is not None:
+        errors.append(f"{TEMPLATE}: PackageVersion must have no Default (the release workflow adds it)")
+    if terraform_default((root / VARIABLES).read_text()):
+        errors.append(f"{VARIABLES}: package_version must have no default (customers set it)")
+    for path in files:
+        if path in NOT_SCANNED:
+            continue
+        try:
+            text = (root / path).read_text()
+        except (UnicodeDecodeError, FileNotFoundError):
+            continue  # binary, or deleted but not yet staged
+        errors.extend(pins(path, text))
+    return errors
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--tag", help="release tag to check, e.g. v1.2.3")
-    args = parser.parse_args()
-    version = app_version()
-    errors = []
-    if args.tag is not None and args.tag != f"v{version}":
-        errors.append(f"tag {args.tag} does not match app.__version__ {version}")
-    for path, pattern, minimum in PINS:
-        text = (ROOT / path).read_text()
-        matches = list(re.finditer(pattern, text, re.MULTILINE))
-        if len(matches) < minimum:
-            errors.append(f"{path}: no pin found for /{pattern}/ (update this check if the file changed)")
-        for m in matches:
-            for found in m.groups():
-                if found != version:
-                    line = text.count("\n", 0, m.start()) + 1
-                    errors.append(f"{path}:{line}: pins {found}, app.__version__ is {version}")
+    try:
+        errors = check(ROOT, tracked_files())
+    except ReleaseError as e:
+        errors = [str(e)]
     for e in errors:
         print(f"error: {e}", file=sys.stderr)
     if not errors:
-        print(f"all release pins are {version}")
+        print(f"no release version is pinned; app.__version__ is {DEV_VERSION}")
     return 1 if errors else 0
 
 

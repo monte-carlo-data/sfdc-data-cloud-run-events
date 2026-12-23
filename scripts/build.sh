@@ -3,9 +3,12 @@
 #
 #   scripts/build.sh                 both architectures
 #   scripts/build.sh arm64           one architecture (arm64 or x86_64)
+#   scripts/build.sh --version <version> [arch]   with that version, such as 1.2.3 (the release
+#                                                 workflow passes the tag's)
 #
 # Output in dist/: sfdc-run-events-<version>-<arch>.zip and a matching .sha256 file in the
-# format `sha256sum -c` reads. <version> is app.__version__.
+# format `sha256sum -c` reads. <version> is the --version given, written into the zip's
+# app/__init__.py; without it, app.__version__ as in the repository (the development version 0.0.0-dev).
 #
 # Needs Python 3.12 (python3.12 on PATH, or PYTHON=/path/to/python3.12) and network access to PyPI.
 # Every dependency is installed from requirements.lock with hash checking, as prebuilt Linux
@@ -31,10 +34,25 @@ if grep -E '^[A-Za-z0-9._-]+==[^ ]+ *;' requirements.lock; then
   exit 1
 fi
 
-archs=("$@")
+# Every argument is checked before anything is built.
+version=""
+archs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then echo "error: --version needs a value, such as 1.2.3" >&2; exit 1; fi
+      version="$2"
+      shift 2
+      ;;
+    arm64 | x86_64) archs+=("$1"); shift ;;
+    *) echo "error: unknown argument '$1' (use arm64, x86_64 or --version <version>)" >&2; exit 1 ;;
+  esac
+done
 if [ ${#archs[@]} -eq 0 ]; then archs=(arm64 x86_64); fi
 
-version="$("$python" -c 'import ast,sys; t=ast.parse(open("app/__init__.py").read()); print(next(n.value.value for n in t.body if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id == "__version__" for x in n.targets)))')"
+version="${version:-$("$python" -c 'import sys; sys.path.insert(0, "scripts"); import release_version as r; print(r.module_version(open("app/__init__.py").read()))')}"
+"$python" -c 'import sys; sys.path.insert(0, "scripts"); import release_version as r; sys.exit(not r.VERSION.fullmatch(sys.argv[1]))' "$version" \
+  || { echo "error: version '$version' does not look like 1.2.3" >&2; exit 1; }
 dist="$root/dist"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -79,6 +97,7 @@ for arch in "${archs[@]}"; do
   else
     cp -R app "$stage/app"
   fi
+  "$python" scripts/release_version.py stamp "$stage/app/__init__.py" "$version"
 
   # The zip redistributes the dependencies above, so it carries the license and the notices too.
   for f in LICENSE NOTICE; do

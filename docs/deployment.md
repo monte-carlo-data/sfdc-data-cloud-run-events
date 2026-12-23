@@ -320,7 +320,7 @@ has the template (`sfdc-run-events.yaml`) and one zip per architecture. CloudFor
 deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy the zip there first.
 
 ```bash
-VERSION=0.4.0
+VERSION=<version>     # the release to deploy, without the v (the tag v1.2.3 is version 1.2.3)
 ARCH=arm64            # or x86_64
 BUCKET=<a bucket of yours in the target region>
 BASE=https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v$VERSION
@@ -355,7 +355,9 @@ add `ScheduleState=DISABLED` and see [Start paused and run once by hand](#start-
 
 For a Salesforce sandbox add `SalesforceLoginUrl=https://test.salesforce.com`. The zip is expected
 at `sfdc-run-events-<PackageVersion>-<Architecture>.zip` at the root of the bucket; if you put it
-somewhere else, pass its key as `PackageS3Key`. All parameters are listed in the
+somewhere else, pass its key as `PackageS3Key`. The template attached to a release defaults
+`PackageVersion` to that release; the template in the repository has no default, so with it you
+must pass `PackageVersion`. All parameters are listed in the
 [parameter reference](#parameter-reference).
 
 **Several Salesforce orgs in one account and region:** deploy one stack per org with a different
@@ -378,11 +380,11 @@ provider "aws" {
 }
 
 module "sfdc_run_events" {
-  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v0.4.0"
+  source = "github.com/monte-carlo-data/sfdc-data-cloud-run-events//deploy/terraform?ref=v<version>"
 
-  package_version = "0.4.0"
+  package_version = "<version>" # required: the same release as ?ref=, without the v
   architecture    = "arm64"
-  package_sha256  = "<contents of sfdc-run-events-0.4.0-arm64.zip.sha256, first field>"
+  package_sha256  = "<contents of sfdc-run-events-<version>-arm64.zip.sha256, first field>"
 
   salesforce_secret_arn          = "<salesforce secret ARN>"
   monte_carlo_secret_arn         = "<monte carlo secret ARN>"
@@ -399,6 +401,11 @@ terraform init
 terraform apply
 ```
 
+`package_version` is required and has no default: set it to the release in the module's `?ref=`,
+so the module and the zip are the same release, and an upgrade is always a change you make. The
+module of 0.4.0 and earlier defaulted it to its own release; with a later module, a configuration
+that doesn't set it fails at `terraform plan` with `No value for required variable`.
+
 Requirements: Terraform 1.5 or later, AWS provider 6.0 or later, and `bash`, `curl`, `python3` and
 `sha256sum` or `shasum` on the machine running Terraform (used to download and check the zip).
 
@@ -407,7 +414,7 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
 `package_sha256`, the module checks the file against it.
 
 ```hcl
-  package_path   = "${path.root}/sfdc-run-events-0.4.0-arm64.zip"
+  package_path   = "${path.root}/sfdc-run-events-<version>-arm64.zip"
   package_sha256 = "<expected SHA-256>"
 ```
 
@@ -623,7 +630,9 @@ If you created the stack with `--tags`, pass the same `--tags` on every later `d
 pause and resume): a `deploy` without `--tags` removes the stack's tags from its resources.
 
 **Terraform:** change `package_version`, `package_sha256` and the `?ref=` of the module source to
-the new release, then `terraform init -upgrade` and `terraform apply`.
+the new release, then `terraform init -upgrade` and `terraform apply`. Upgrading from 0.4.0 or
+earlier: `package_version` is now required, so set it if your configuration relied on the module's
+default.
 
 Use the template or module and the zip of the same release: the alarms read the log lines of
 that version, so mixing releases can leave an alarm that never fires.
@@ -673,11 +682,11 @@ Every release zip has a `.sha256` file next to it, and a build provenance attest
 GitHub Actions.
 
 ```bash
-sha256sum -c sfdc-run-events-0.4.0-arm64.zip.sha256        # Linux
-shasum -a 256 -c sfdc-run-events-0.4.0-arm64.zip.sha256    # macOS
+sha256sum -c sfdc-run-events-<version>-arm64.zip.sha256        # Linux
+shasum -a 256 -c sfdc-run-events-<version>-arm64.zip.sha256    # macOS
 
 # Proves the zip was built by this repository's release workflow:
-gh attestation verify sfdc-run-events-0.4.0-arm64.zip \
+gh attestation verify sfdc-run-events-<version>-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
 ```
@@ -695,11 +704,11 @@ those hosts, download both files on a machine that can reach them and verify off
 
 ```bash
 # On a connected machine: writes sha256:<digest of the zip>.jsonl, and the trust root
-gh attestation download sfdc-run-events-0.4.0-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
+gh attestation download sfdc-run-events-<version>-arm64.zip --repo monte-carlo-data/sfdc-data-cloud-run-events
 gh attestation trusted-root > trusted_root.jsonl
 
 # On the offline machine, with the zip and both files
-gh attestation verify sfdc-run-events-0.4.0-arm64.zip \
+gh attestation verify sfdc-run-events-<version>-arm64.zip \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml \
   --bundle "sha256:<digest of the zip>.jsonl" --custom-trusted-root trusted_root.jsonl
@@ -710,7 +719,7 @@ SHA-256 in base64:
 
 ```bash
 aws lambda get-function-configuration --function-name mc-sfdc-run-events --query CodeSha256 --output text
-openssl dgst -sha256 -binary sfdc-run-events-0.4.0-arm64.zip | base64
+openssl dgst -sha256 -binary sfdc-run-events-<version>-arm64.zip | base64
 ```
 
 For a function deployed from a [container image](#build-a-container-image), Lambda reports the
@@ -728,10 +737,17 @@ what runs in your account. You need Python 3.12, `git` and access to PyPI.
 ```bash
 git clone https://github.com/monte-carlo-data/sfdc-data-cloud-run-events.git
 cd sfdc-data-cloud-run-events
-git checkout v0.4.0
-scripts/build.sh            # or: scripts/build.sh arm64
-ls dist/                    # sfdc-run-events-0.4.0-arm64.zip, ...-x86_64.zip and their .sha256 files
+git checkout v<version>
+scripts/build.sh --version <version>   # or: scripts/build.sh --version <version> arm64
+ls dist/                    # sfdc-run-events-<version>-arm64.zip, ...-x86_64.zip and their .sha256 files
 ```
+
+`--version` is the release you checked out, without the v. The release workflow passes the same value
+from the tag: it is written into the zip's `app/__init__.py`, which the collector reports in its logs
+and its `User-Agent`, and into the file names. Without it, the build reports the development version
+`0.0.0-dev` (the value in the repository) and doesn't match the release. Releases of 0.4.0 and
+earlier take no `--version`: their version is in the repository, and `scripts/build.sh` alone
+builds them.
 
 Deploy it like a release zip: copy it to your bucket for CloudFormation, or set `package_path` for
 Terraform.
@@ -749,8 +765,8 @@ How the build works:
 **Reproducibility.** Building the same commit twice gives byte-for-byte the same zip: entries are
 sorted, timestamps and file modes are fixed, and nothing machine-specific (such as the path of the
 build's Python) is written into it. CI checks this on every change, and builds on Linux (where
-releases are built) and macOS have given the same checksums. Your build should therefore match the
-release's `.sha256`. If it doesn't, the usual cause is a different compression library (the zlib
+releases are built) and macOS have given the same checksums. Built with the release's `--version`, your
+build should therefore match the release's `.sha256`. If it doesn't, the usual cause is a different compression library (the zlib
 Python uses) or a different `pip` (`build.sh` uses the one pinned in `requirements-dev.lock`):
 the contents are the same but the bytes are not. To compare contents rather than bytes, unzip both and diff the folders.
 
@@ -819,13 +835,18 @@ git checkout v<version>
 # An AWS Lambda Python 3.12 base image, or one built from it:
 docker buildx build --platform linux/arm64 --provenance=false --load \
   -f deploy/container/Dockerfile --build-arg BASE_IMAGE=<your base image> \
-  -t sfdc-run-events:<version>-arm64 .
+  --build-arg SFDC_RUN_EVENTS_VERSION=<version> -t sfdc-run-events:<version>-arm64 .
 
 # Any other base image with Python 3.12:
 docker buildx build --platform linux/arm64 --provenance=false --load \
   -f deploy/container/Dockerfile --target generic --build-arg BASE_IMAGE=<your base image> \
-  -t sfdc-run-events:<version>-arm64 .
+  --build-arg SFDC_RUN_EVENTS_VERSION=<version> -t sfdc-run-events:<version>-arm64 .
 ```
+
+`SFDC_RUN_EVENTS_VERSION` is the release you checked out, without the v; it is the version the collector reports,
+as in the release zip. Without it the image reports `0.0.0-dev` and its `app/__init__.py` differs
+from the release zip's. Images of 0.4.0 and earlier take no `SFDC_RUN_EVENTS_VERSION`: their version is in the
+repository.
 
 Without `BASE_IMAGE`, the build stops with `base name (${BUILD_IMAGE}) should not be blank`
 (`BUILD_IMAGE` defaults to `BASE_IMAGE`). A successful build prints four `InvalidDefaultArgInFrom`
@@ -1422,7 +1443,7 @@ with a `level` and a `msg`.
 |---|---|---|---|
 | `PackageS3Bucket` | — | required | Bucket holding the zip (same region) |
 | `PackageS3Key` | — | `sfdc-run-events-<version>-<arch>.zip` | Key of the zip |
-| `PackageVersion` | `package_version` | pinned release | Release to deploy |
+| `PackageVersion` | `package_version` | the release's own version (template attached to a release); required otherwise, and always required in Terraform | Release to deploy, such as `1.2.3` |
 | — | `package_sha256` | required to download | Expected SHA-256 of the zip |
 | — | `package_url` | the GitHub release asset | Where to download the zip from |
 | — | `package_path` | — | Local zip; skips the download |

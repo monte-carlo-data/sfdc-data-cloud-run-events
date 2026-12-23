@@ -22,6 +22,7 @@ import yaml
 TEMPLATE = Path(__file__).resolve().parent.parent / "deploy/cloudformation/sfdc-run-events.yaml"
 SNAPSHOT = Path(__file__).resolve().parent / "cloudformation_without_vpc.json"
 NO_VALUE = object()
+TEST_VERSION = "1.2.3"
 PSEUDO = {
     "AWS::Partition": "aws",
     "AWS::Region": "us-east-1",
@@ -68,6 +69,9 @@ def _template():
 
 def _params(template, **values):
     params = {name: p.get("Default") for name, p in template["Parameters"].items()}
+    # No default in the repository; the release workflow adds one (scripts/release_version.py).
+    if params["PackageVersion"] is None:
+        params["PackageVersion"] = TEST_VERSION
     params.update(values)
     return params
 

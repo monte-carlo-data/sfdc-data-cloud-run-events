@@ -37,7 +37,7 @@ jobs:
             diff <(pins "$f") <(grep -E '^[A-Za-z0-9._-]+==' "$f" | sed 's/ .*//') \
               || { echo "::error::$f is out of date. Run scripts/lock.sh and commit the result."; exit 1; }
           done
-      - name: Release pins match app.__version__
+      - name: No release version pinned (releases take it from the tag)
         run: python scripts/check_versions.py
       - name: NOTICE lists every bundled package
         run: python scripts/check_notice.py
@@ -105,6 +105,8 @@ jobs:
           second="$(cat dist/*.sha256)"
           echo "$first"
           if [ "$first" != "$second" ]; then echo "::error::Two builds of the same commit differ"; echo "$second"; exit 1; fi
+      - name: Without --version, the zip is the development version
+        run: python scripts/release_version.py check-zip dist/*.zip 0.0.0-dev
       - name: Import every module in the Lambda image
         run: scripts/smoke_test.sh dist/*.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -171,6 +173,23 @@ jobs:
             echo "::error::The generic image adds other files than the runtime client and boto3"
             echo "added:    $added"; echo "expected: $expected"; exit 1
           fi
+      - name: SFDC_RUN_EVENTS_VERSION changes only the version
+        run: |
+          docker buildx build --platform "${{ matrix.platform }}" --provenance=false --load \
+            -f deploy/container/Dockerfile --build-arg BASE_IMAGE="$LAMBDA_BASE" \
+            --build-arg SFDC_RUN_EVENTS_VERSION=1.2.3 -t image:lambda-versioned .
+          mkdir versioned
+          cid="$(docker create image:lambda-versioned)"
+          docker cp "$cid:/var/task/." versioned/
+          docker rm "$cid" >/dev/null
+          # Same files as the zip, except app/__init__.py, which says 1.2.3.
+          changed="$(diff -rq zip versioned || true)"
+          if [ "$changed" != "Files zip/app/__init__.py and versioned/app/__init__.py differ" ]; then
+            echo "::error::Unexpected differences: $changed"; exit 1
+          fi
+          cp zip/app/__init__.py "$RUNNER_TEMP/init.py"
+          python3 scripts/release_version.py stamp "$RUNNER_TEMP/init.py" 1.2.3
+          diff "$RUNNER_TEMP/init.py" versioned/app/__init__.py
       - name: Import every module, as a non-root user on a read-only file system
         run: |
           for target in lambda generic; do

@@ -30,7 +30,7 @@
       ],
       "Code": {
         "S3Bucket": null,
-        "S3Key": "sfdc-run-events-0.4.0-arm64.zip"
+        "S3Key": "sfdc-run-events-1.2.3-arm64.zip"
       },
       "Description": "Monte Carlo Salesforce Data Cloud run-events collector",
       "Environment": {

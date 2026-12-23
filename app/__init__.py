@@ -1,4 +1,5 @@
 """Monte Carlo collector for Salesforce Data Cloud run events (AWS Lambda)."""
 
-# Released as the GitHub release tag and zip name; bump on every release.
-__version__ = "0.4.0"
+# A release build replaces this with the version from its tag (scripts/release_version.py); never
+# edit it for a release.
+__version__ = "0.0.0-dev"

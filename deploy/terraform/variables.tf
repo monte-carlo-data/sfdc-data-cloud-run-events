@@ -1,9 +1,8 @@
 # Package
 
 variable "package_version" {
-  description = "Release to deploy. With package_path unset, the module downloads this release's zip from GitHub."
+  description = "Release to deploy, such as 1.2.3 (required, no default). With package_path unset, the module downloads this release's zip from GitHub."
   type        = string
-  default     = "0.4.0"
 
   validation {
     condition     = can(regex("^\\d+\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$", var.package_version))
