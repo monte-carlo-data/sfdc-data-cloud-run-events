@@ -120,6 +120,10 @@ The version comes from the release tag; nothing in the repository is edited for 
 module's `package_version` have no default, and the docs write `<version>`. CI fails if a concrete
 version creeps back in (`scripts/check_versions.py`).
 
+**Who can release.** A repository ruleset lets only repository admins create, update or delete tags
+matching `v*`. Publishing a release with a new tag, pushing a bare tag, and the recovery steps
+below that delete a tag all need a repository admin.
+
 To release, on GitHub: **Releases > Draft a new release**, choose a new tag `v<major>.<minor>.<patch>`
 (for example `v1.2.3`) on `main`, click **Generate release notes**, add anything customers must know
 (see below), and **Publish release**.
@@ -127,20 +131,24 @@ To release, on GitHub: **Releases > Draft a new release**, choose a new tag `v<m
 Publishing creates the tag, and the tag starts the [release workflow](.github/workflows/release.yml),
 which:
 
-1. puts a notice on the release that its files are being built;
+1. puts a notice on the release that its files are being built, and makes it a pre-release so
+   that a release without its files is never the Latest one (it records whether the release was a
+   pre-release and the Latest one, to restore that at the end);
 2. refuses a tag that isn't `vX.Y.Z`, runs the tests, builds both zips with the tag's version
    (written into `app/__init__.py` in the zip), checks that they report it and imports them in the
    Lambda image;
 3. renders the release's `sfdc-run-events.yaml` with `PackageVersion` defaulting to the tag's
    version, checks it and lints it;
 4. attests the zips and the template, attaches them and their `.sha256` files to the release,
-   appends the checksums to the notes (the notes you wrote or generated are kept) and removes the
-   notice.
+   appends the checksums to the notes (the notes you wrote or generated are kept), removes the
+   notice, and restores the pre-release and Latest state the release had: a release you published as
+   a pre-release stays one, and a release that was Latest is Latest again unless a higher version
+   became Latest meanwhile.
 
 It takes about ten minutes. Pushing a bare tag `vX.Y.Z` also works: the workflow then creates the
-release, as a draft with generated notes, and publishes it once its files are attached. If a draft
-release for that tag already exists (saved earlier from the UI), the workflow attaches the files to
-that draft and publishes it.
+release, as a draft with generated notes, and publishes it once its files are attached; GitHub
+picks the Latest release by date and version. If a draft release for that tag already exists (saved
+earlier from the UI), the workflow attaches the files to that draft and publishes it.
 
 Only a new tag starts the workflow, and the workflow only runs on a tag that is on `main` (it fails
 otherwise). A release created for a tag that **already exists** builds nothing: for example
@@ -157,16 +165,18 @@ module `?ref=` with the new zip. The first release after 0.4.0 must say that the
 fails at `terraform plan` until it sets `package_version`.
 
 **If the workflow fails** after you published, the release has no files or only some, and the
-workflow replaces the notice with a warning not to deploy the release. Customers can see it, so act
+workflow replaces the notice with a warning not to deploy the release; it stays a pre-release, so it
+isn't the Latest one. Customers can see it, so act
 on it soon:
 
-- A transient failure (a runner, a download, PyPI): **Re-run failed jobs** on the workflow run.
-  A re-run never replaces a file already attached (it stops if a rebuilt file differs) and removes
-  the warning when it succeeds.
+- A transient failure (a runner, a download, PyPI, the GitHub API): **Re-run failed jobs** on the
+  workflow run. A re-run never replaces a file already attached (it stops if a rebuilt file
+  differs), and when it succeeds it removes the warning and restores the release's state.
 - A failure in the code at the tag (or a tag not on `main`): the tag can't be fixed in place.
   Delete the release and its tag (Releases > the release > Delete, then
-  `git push --delete origin v<version>`), merge the fix, and publish a new release. Reuse the version only if nobody can have deployed it (it never had files);
-  otherwise take the next one.
+  `git push --delete origin v<version>`; a repository admin), merge the fix, and publish a new
+  release. Reuse the version only if nobody can have deployed it (it never had files); otherwise
+  take the next one.
 
 **Without releasing**, run the workflow by hand: Actions > Release > Run workflow, on any branch,
 with a version such as `0.0.0`. That dry run builds and checks the zips and the template for that

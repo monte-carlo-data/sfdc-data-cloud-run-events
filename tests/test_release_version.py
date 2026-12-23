@@ -283,3 +283,115 @@ def test_command_line(tmp_path):
 
     check = subprocess.run([sys.executable, str(ROOT / "scripts/check_versions.py")], capture_output=True, text=True)
     assert check.returncode == 0, check.stderr
+
+
+def _release(**fields):
+    return {"isDraft": False, "isPrerelease": False, "assets": [], "body": GENERATED, **fields}
+
+
+def test_mark_makes_a_published_release_without_files_a_pre_release_and_records_its_state():
+    change = rv.mark(_release(), "v1.2.3", "v1.2.3", "building")
+
+    assert change["prerelease"] is True
+    assert "being built" in change["body"] and "* Something by @someone" in change["body"]
+    assert rv.recorded_state(change["body"]) == (False, True)
+
+
+def test_mark_keeps_the_first_recorded_state():
+    building = rv.mark(_release(), "v1.2.3", "v1.2.3", "building")
+    # Now a pre-release, so no longer Latest: a later mark must not record that.
+    later = _release(isPrerelease=True, body=building["body"])
+
+    failed = rv.mark(later, "v1.2.3", "v1.2.2", "failed")
+    again = rv.mark(_release(isPrerelease=True, body=failed["body"]), "v1.2.3", "v1.2.2", "building")
+
+    assert rv.recorded_state(failed["body"]) == (False, True)
+    assert "[!WARNING]" in failed["body"] and "being built" not in failed["body"]
+    assert rv.recorded_state(again["body"]) == (False, True)
+
+
+def test_mark_leaves_drafts_releases_with_files_and_complete_releases():
+    body = rv.release_notes(GENERATED, "done", ["abc  x.zip"])
+    complete = [{"name": n} for n in rv.release_files("1.2.3")]
+    assert rv.mark(_release(isDraft=True), "v1.2.3", "", "building") is None
+    assert rv.mark(_release(assets=[{"name": "sfdc-run-events.yaml"}]), "v1.2.3", "", "building") is None
+    assert rv.mark(_release(assets=complete, body=body), "v1.2.3", "v1.2.3", "failed") is None
+    assert rv.mark(_release(assets=complete[:3]), "v1.2.3", "v1.2.3", "failed")["prerelease"] is True
+
+
+@pytest.mark.parametrize(
+    ("before", "latest_at_finish", "prerelease", "make_latest"),
+    [
+        ((False, True), "v1.2.2", False, "true"),  # was Latest: Latest again
+        ((False, True), "", False, "true"),  # no Latest release meanwhile
+        ((False, False), "v1.3.0", False, "false"),  # an older version published after a newer one
+        ((True, False), "v1.2.2", True, "false"),  # published as a pre-release on purpose
+        ((False, True), "v1.3.0", False, "false"),  # a higher version became Latest meanwhile
+    ],
+)
+def test_finish_restores_the_recorded_state(before, latest_at_finish, prerelease, make_latest):
+    marked = rv.release_notes(GENERATED, "building", [], before)
+
+    change = rv.finish(_release(isPrerelease=True, body=marked), "v1.2.3", latest_at_finish, ["abc  x.zip"])
+
+    assert change["prerelease"] is prerelease and change["make_latest"] == make_latest
+    assert change["draft"] is False
+    assert rv.STATUS_START not in change["body"] and "release-workflow-original" not in change["body"]
+    assert "abc  x.zip" in change["body"]
+
+
+def test_finish_publishes_a_draft_and_lets_github_pick_latest():
+    assert rv.finish(_release(isDraft=True), "v1.2.3", "v1.3.0", [])["make_latest"] == "legacy"
+    draft_pre = rv.finish(_release(isDraft=True, isPrerelease=True), "v1.2.3", "", [])
+    assert draft_pre["make_latest"] == "false" and "prerelease" not in draft_pre
+
+
+def test_finish_leaves_the_state_of_a_release_it_never_marked():
+    change = rv.finish(_release(isPrerelease=True), "v1.2.3", "v1.2.2", [])
+    assert change.keys() == {"body", "draft"}
+
+
+def test_a_stray_recorded_state_is_removed_with_the_notice():
+    marked = rv.release_notes(GENERATED, "building", [], (False, True)).replace(rv.STATUS_START, "")
+    assert "release-workflow-original" not in rv.release_notes(marked, "done", [])
+
+
+FAKE_GH = """#!/usr/bin/env bash
+# Answers from $FAKE_DIR/answers, one line per call: ok, notfound or error.
+n=$(cat "$FAKE_DIR/calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_DIR/calls"
+case "$(sed -n "${n}p" "$FAKE_DIR/answers")" in
+  ok) echo '{"isDraft":false}' ;;
+  notfound) if [ "$1" = api ]; then echo "gh: Not Found (HTTP 404)" >&2; else echo "release not found" >&2; fi; exit 1 ;;
+  *) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+esac
+"""
+
+
+@pytest.mark.parametrize(
+    ("command", "answers", "code", "calls"),
+    [
+        (["view", "v1.2.3", "isDraft"], ["ok"], 0, 1),
+        (["view", "v1.2.3", "isDraft"], ["error", "error", "ok"], 0, 3),
+        (["view", "v1.2.3", "isDraft"], ["notfound"], 1, 1),
+        (["view", "v1.2.3", "isDraft"], ["error", "notfound"], 1, 2),
+        (["view", "v1.2.3", "isDraft"], ["error"] * 3, 2, 3),
+        (["latest"], ["notfound"], 0, 1),
+        (["latest"], ["error"] * 3, 2, 3),
+    ],
+)
+def test_release_api_retries_errors_and_reports_a_missing_release(tmp_path, command, answers, code, calls):
+    gh = tmp_path / "gh"
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    (tmp_path / "answers").write_text("\n".join(answers) + "\n")
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "GH": str(gh),
+        "FAKE_DIR": str(tmp_path),
+        "GITHUB_REPOSITORY": "example/example",
+        "RELEASE_API_ATTEMPTS": "3",
+        "RELEASE_API_DELAY": "0",
+    }
+    result = subprocess.run(["bash", str(ROOT / "scripts/release_api.sh"), *command], env=env, capture_output=True)
+    assert result.returncode == code, result.stderr
+    assert int((tmp_path / "calls").read_text()) == calls

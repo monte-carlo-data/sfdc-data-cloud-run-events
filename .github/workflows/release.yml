@@ -3,8 +3,9 @@ name: Release
 # A release is published from the GitHub UI: "Draft a new release", a new tag vX.Y.Z on main,
 # generated notes, "Publish release". Creating the tag starts this workflow, which takes the version
 # from the tag, builds and checks both zips and the CloudFormation template for that version, and
-# attaches them, with their SHA-256 files, to the release. A tag pushed without a release gets a
-# release with generated notes, published once its files are attached.
+# attaches them, with their SHA-256 files, to the release. Until its files are attached, a published
+# release is a pre-release, so it is never the Latest one without them. A tag pushed without a
+# release gets a release with generated notes, published once its files are attached.
 #
 # Only the tag push starts it: publishing from the UI creates the tag, so a `release: published`
 # trigger as well would build every release twice, and on its own it would miss bare tags.
@@ -42,19 +43,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Notice on a published release that has no files yet
+      - name: Notice on a published release that has no files yet, and not Latest until it has
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          # Published from the UI, the release is visible before its files exist; say so on it. A bare
-          # tag has no release yet (one is created as a draft later), and a release that already has
-          # its files (a re-run) needs no notice.
-          info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets,body 2>/dev/null)" || exit 0
-          if [ "$(jq -r '.isDraft' <<<"$info")" = "true" ] || [ "$(jq '.assets | length' <<<"$info")" -gt 0 ]; then exit 0; fi
-          jq -r '.body // ""' <<<"$info" > body.md
-          python3 scripts/release_version.py notes body.md building > notes.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          # Published from the UI, the release is visible before its files exist: say so on it, and
+          # make it a pre-release so it isn't the Latest release meanwhile (publish restores its own
+          # state). A bare tag has no release yet (one is created as a draft later), and a release
+          # that already has files (a re-run) is left as it is. Only "no such release" counts as no
+          # release; other API errors are retried, then fail the job.
+          found=0
+          scripts/release_api.sh view "$TAG" databaseId,isDraft,isPrerelease,assets,body > release.json || found=$?
+          if [ "$found" -eq 1 ]; then echo "No release for $TAG yet."; exit 0; fi
+          if [ "$found" -ne 0 ]; then exit "$found"; fi
+          latest="$(scripts/release_api.sh latest)"
+          marked=0
+          python3 scripts/release_version.py mark "$TAG" release.json "$latest" building > change.json || marked=$?
+          if [ "$marked" -eq 3 ]; then echo "Nothing to mark."; exit 0; fi
+          if [ "$marked" -ne 0 ]; then exit "$marked"; fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq .databaseId release.json)" --input change.json > /dev/null
 
   build:
     name: Build ${{ matrix.arch }}
@@ -218,14 +226,18 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           files=(dist/*.zip dist/*.sha256 dist/sfdc-run-events.yaml)
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          found=0
+          src/scripts/release_api.sh view "$TAG" isDraft > /dev/null || found=$?
+          if [ "$found" -eq 1 ]; then
             # A tag pushed without a release: a draft until its files are attached, published below.
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
               --title "$TAG" --generate-notes
+          elif [ "$found" -ne 0 ]; then
+            exit "$found"
           fi
           # Never replace a file the release already has (a re-run, or files attached by hand).
           # Upload missing files only, and stop if a file this run built differs from the one there.
-          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          existing="$(src/scripts/release_api.sh view "$TAG" assets | jq -r '.assets[].name')"
           mkdir -p published
           for f in "${files[@]}"; do
             name="$(basename "$f")"
@@ -242,15 +254,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          # Keeps the notes written or generated for the release; replaces the status notice and
-          # appends the checksums.
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > body.md
-          python3 src/scripts/release_version.py notes body.md "done" \
-            dist/*.sha256 > notes.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
-          fi
+          # One change: the notes written or generated for the release, without the notice and with
+          # the checksums; published; and the pre-release and Latest state the release had before
+          # the workflow made it a pre-release (src/scripts/release_version.py, finish).
+          src/scripts/release_api.sh view "$TAG" databaseId,isDraft,isPrerelease,body > release.json
+          latest="$(src/scripts/release_api.sh latest)"
+          python3 src/scripts/release_version.py finish "$TAG" release.json "$latest" dist/*.sha256 > change.json
+          jq 'del(.body)' change.json
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq .databaseId release.json)" --input change.json > /dev/null
 
   failed:
     name: Mark the release as failed
@@ -269,15 +280,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          # A draft (or no release) is invisible to customers; a published one gets a warning that
-          # stays until a re-run succeeds. The failed run itself is what the publisher sees.
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets > release.json 2>/dev/null || exit 0
-          if [ "$(jq -r '.isDraft' release.json)" = "true" ]; then exit 0; fi
-          # A release that already has all its files and its checksums in the notes (a failed re-run
-          # of a release that had succeeded) is complete: leave it as it is.
-          if python3 scripts/release_version.py complete "$TAG" release.json; then
-            echo "The release already has all its files; not marking it as failed."; exit 0
-          fi
-          jq -r '.body // ""' release.json > body.md
-          python3 scripts/release_version.py notes body.md failed > notes.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          # A draft (or no release) is invisible to customers. A published one gets a warning that
+          # stays until a re-run succeeds, and stays a pre-release, so it isn't the Latest release. A
+          # release that already had all its files (a failed re-run of one that had succeeded) is
+          # left as it is. The failed run itself is what the publisher sees.
+          found=0
+          scripts/release_api.sh view "$TAG" databaseId,isDraft,isPrerelease,assets,body > release.json || found=$?
+          if [ "$found" -eq 1 ]; then echo "No release for $TAG."; exit 0; fi
+          if [ "$found" -ne 0 ]; then exit "$found"; fi
+          latest="$(scripts/release_api.sh latest)"
+          marked=0
+          python3 scripts/release_version.py mark "$TAG" release.json "$latest" failed > change.json || marked=$?
+          if [ "$marked" -eq 3 ]; then echo "Nothing to mark."; exit 0; fi
+          if [ "$marked" -ne 0 ]; then exit "$marked"; fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq .databaseId release.json)" --input change.json > /dev/null
