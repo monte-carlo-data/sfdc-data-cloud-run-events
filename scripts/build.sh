@@ -35,7 +35,7 @@ fi
 
 version=""
 if [ "${1:-}" = "--version" ]; then
-  if [ $# -lt 2 ]; then echo "error: --version needs a value, such as 1.2.3" >&2; exit 1; fi
+  if [ $# -lt 2 ] || [ -z "$2" ]; then echo "error: --version needs a value, such as 1.2.3" >&2; exit 1; fi
   version="$2"
   shift 2
 fi

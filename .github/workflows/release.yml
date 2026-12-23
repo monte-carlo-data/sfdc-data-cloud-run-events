@@ -178,7 +178,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          files=(dist/*.zip dist/*.zip.sha256 dist/sfdc-run-events.yaml)
+          files=(dist/*.zip dist/*.sha256 dist/sfdc-run-events.yaml)
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # A tag pushed without a release: a draft until its files are attached, published below.
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
@@ -207,7 +207,7 @@ jobs:
           # appends the checksums.
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > body.md
           python3 src/scripts/release_version.py notes body.md "done" \
-            dist/*.zip.sha256 dist/sfdc-run-events.yaml.sha256 > notes.md
+            dist/*.sha256 > notes.md
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
           if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
@@ -215,7 +215,7 @@ jobs:
 
   failed:
     name: Mark the release as failed
-    if: failure() && github.event_name == 'push'
+    if: (failure() || cancelled()) && github.event_name == 'push'
     needs: [announce, build, assets, publish]
     runs-on: ubuntu-24.04
     permissions:

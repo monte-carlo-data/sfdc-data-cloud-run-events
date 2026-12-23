@@ -157,6 +157,7 @@ V = "4.5.6"
 PINS = [
     f"curl -fLO $BASE/sfdc-run-events-{V}-arm64.zip",
     f"docker tag sfdc-run-events:{V}-arm64 repo",
+    f"--build-arg SFDC_RUN_EVENTS_VERSION={V}",
     f"https://github.com/o/r/releases/download/v{V}/x.zip",
     f'source = "github.com/o/r//deploy/terraform?ref=v{V}"',
     f"git checkout v{V}",
@@ -176,7 +177,7 @@ def test_a_pinned_release_is_found(tmp_path, line):
 
 def test_placeholders_and_prose_are_not_pins(tmp_path):
     text = (
-        "VERSION=<version>\ngit checkout v<version>\nsfdc-run-events-<version>-arm64.zip\n"
+        "sfdc-run-events:0.0.0-dev-arm64\nVERSION=<version>\ngit checkout v<version>\nsfdc-run-events-<version>-arm64.zip\n"
         "The module of 0.4.0 and earlier, 0.3.1 and later.\nsfdc-run-events-$VERSION-$ARCH.zip\n"
     )
     root = _repo(tmp_path, {"docs/x.md": text})

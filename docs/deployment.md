@@ -835,17 +835,17 @@ git checkout v<version>
 # An AWS Lambda Python 3.12 base image, or one built from it:
 docker buildx build --platform linux/arm64 --provenance=false --load \
   -f deploy/container/Dockerfile --build-arg BASE_IMAGE=<your base image> \
-  --build-arg VERSION=<version> -t sfdc-run-events:<version>-arm64 .
+  --build-arg SFDC_RUN_EVENTS_VERSION=<version> -t sfdc-run-events:<version>-arm64 .
 
 # Any other base image with Python 3.12:
 docker buildx build --platform linux/arm64 --provenance=false --load \
   -f deploy/container/Dockerfile --target generic --build-arg BASE_IMAGE=<your base image> \
-  --build-arg VERSION=<version> -t sfdc-run-events:<version>-arm64 .
+  --build-arg SFDC_RUN_EVENTS_VERSION=<version> -t sfdc-run-events:<version>-arm64 .
 ```
 
-`VERSION` is the release you checked out, without the v; it is the version the collector reports,
+`SFDC_RUN_EVENTS_VERSION` is the release you checked out, without the v; it is the version the collector reports,
 as in the release zip. Without it the image reports `0.0.0-dev` and its `app/__init__.py` differs
-from the release zip's. Images of 0.4.0 and earlier take no `VERSION`: their version is in the
+from the release zip's. Images of 0.4.0 and earlier take no `SFDC_RUN_EVENTS_VERSION`: their version is in the
 repository.
 
 Without `BASE_IMAGE`, the build stops with `base name (${BUILD_IMAGE}) should not be blank`

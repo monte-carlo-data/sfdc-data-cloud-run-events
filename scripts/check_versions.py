@@ -30,13 +30,13 @@ V = r"(\d+\.\d+\.\d+(?:[-.][0-9A-Za-z]+)*)"
 # What a pinned release looks like, wherever it is.
 PIN_PATTERNS = [
     rf"sfdc-run-events-{V}-",  # a zip or its .sha256
-    rf"sfdc-run-events:{V}",  # an image tag
+    rf"sfdc-run-events:{V}-(?:arm64|x86_64)\b",  # an image tag
     rf"releases/download/v{V}",
     rf"[?&]ref=v{V}",
     rf"\bgit checkout v{V}",
     rf"\bpackage_version\s*=\s*\"{V}\"",
     rf"\bPackageVersion=\"?{V}",
-    rf"\bVERSION=\"?{V}",
+    rf"VERSION=\"?{V}",  # also SFDC_RUN_EVENTS_VERSION= (the container build argument)
 ]
 # This checker and its tests hold pin-shaped text on purpose.
 NOT_SCANNED = {"scripts/check_versions.py", "tests/test_release_version.py"}
