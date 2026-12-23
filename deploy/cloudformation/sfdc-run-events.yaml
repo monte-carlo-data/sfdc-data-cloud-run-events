@@ -37,8 +37,9 @@ Parameters:
       for every version: CloudFormation only updates the function when the key changes.
   PackageVersion:
     Type: String
-    Default: 0.4.0
-    Description: Release version. Only used to build the default PackageS3Key.
+    Description: >-
+      Release version, such as 1.2.3. Only used to build the default PackageS3Key. The template
+      attached to a release defaults to that release.
     AllowedPattern: '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$'
   Architecture:
     Type: String

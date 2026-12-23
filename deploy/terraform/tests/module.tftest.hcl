@@ -19,6 +19,7 @@ mock_provider "aws" {
 mock_provider "external" {}
 
 variables {
+  package_version                = "1.2.3"
   package_path                   = "tests/empty.zip"
   salesforce_secret_arn          = "arn:aws:secretsmanager:us-east-1:111122223333:secret:example/salesforce-AbCdEf"
   monte_carlo_secret_arn         = "arn:aws:secretsmanager:us-east-1:111122223333:secret:example/monte-carlo-AbCdEf"
@@ -255,9 +256,19 @@ run "release_download" {
     error_message = "without package_path the module must download"
   }
   assert {
-    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v0.4.0/sfdc-run-events-0.4.0-arm64.zip"
-    error_message = "default download URL must be the pinned release asset"
+    condition     = data.external.package[0].query.url == "https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v1.2.3/sfdc-run-events-1.2.3-arm64.zip"
+    error_message = "default download URL must be package_version's release asset"
   }
+}
+
+run "package_version_with_a_v_is_refused" {
+  command = plan
+
+  variables {
+    package_version = "v1.2.3"
+  }
+
+  expect_failures = [var.package_version]
 }
 
 run "bucket_prefix_from_any_function_name" {

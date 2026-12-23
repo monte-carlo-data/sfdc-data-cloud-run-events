@@ -1,11 +1,27 @@
 name: Release
 
-# Pushing a tag vX.Y.Z builds both zips from that commit and publishes them, with their SHA-256
-# files, as the GitHub Release for the tag. The tag must match app.__version__.
+# A release is published from the GitHub UI: "Draft a new release", a new tag vX.Y.Z on main,
+# generated notes, "Publish release". Creating the tag starts this workflow, which takes the version
+# from the tag, builds and checks both zips and the CloudFormation template for that version, and
+# attaches them, with their SHA-256 files, to the release. A tag pushed without a release gets a
+# release with generated notes, published once its files are attached.
+#
+# Only the tag push starts it: publishing from the UI creates the tag, so a `release: published`
+# trigger as well would build every release twice, and on its own it would miss bare tags.
+#
+# Run by hand (Actions > Release > Run workflow) on any branch, it is a dry run: it builds and checks
+# everything for the version given and uploads the result as workflow artifacts only. It never
+# creates, changes or publishes a release.
 
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build as, without the v (dry run, nothing is published)
+        required: true
+        default: "0.0.0"
 
 permissions:
   contents: read
@@ -15,6 +31,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  announce:
+    name: Mark the release as being built
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Notice on a published release that has no files yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Published from the UI, the release is visible before its files exist; say so on it. A bare
+          # tag has no release yet (one is created as a draft later), and a release that already has
+          # its files (a re-run) needs no notice.
+          info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets,body 2>/dev/null)" || exit 0
+          if [ "$(jq -r '.isDraft' <<<"$info")" = "true" ] || [ "$(jq '.assets | length' <<<"$info")" -gt 0 ]; then exit 0; fi
+          jq -r '.body // ""' <<<"$info" > body.md
+          python3 scripts/release_version.py notes body.md building > notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+
   build:
     name: Build ${{ matrix.arch }}
     strategy:
@@ -32,15 +72,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Tag matches app.__version__, repository is public
+      - name: Version from the tag, repository is public
         env:
+          EVENT: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
           PRIVATE: ${{ github.event.repository.private }}
         run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="v$INPUT_VERSION"; fi
+          # Fails unless the tag is vX.Y.Z.
+          version="$(python scripts/release_version.py tag "$TAG")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           # Customers download the zips, template and module anonymously from this repository.
-          if [ "$PRIVATE" = "true" ]; then echo "::error::Make the repository public before releasing"; exit 1; fi
-          # Every release pin (templates, Terraform module, example and test, docs) must match too.
-          python scripts/check_versions.py --tag "$TAG"
+          if [ "$EVENT" = "push" ] && [ "$PRIVATE" = "true" ]; then
+            echo "::error::Make the repository public before releasing"; exit 1
+          fi
+          # The repository itself pins no release (the version comes from the tag).
+          python scripts/check_versions.py
       - name: Test
         run: |
           python -m venv .venv
@@ -49,7 +97,9 @@ jobs:
           .venv/bin/python -m grpc_tools.protoc -Iproto --python_out=gen --grpc_python_out=gen proto/pubsub_api.proto
           PYTHONPATH=.:gen .venv/bin/python -m pytest -q tests
       - name: Build
-        run: PYTHON=python scripts/build.sh "${{ matrix.arch }}"
+        run: PYTHON=python scripts/build.sh --version "$VERSION" "${{ matrix.arch }}"
+      - name: The zip is that version
+        run: python scripts/release_version.py check-zip dist/*.zip "$VERSION"
       - name: Import every module and the handler in the Lambda image
         run: scripts/smoke_test.sh --require-handler dist/*.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -58,9 +108,52 @@ jobs:
           path: dist/
           retention-days: 7
 
-  publish:
-    name: Publish release
+  assets:
+    name: Template and checks
     needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zip-*
+          path: dist
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+      - name: Render the template for the version
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="v$INPUT_VERSION"; fi
+          version="$(python3 scripts/release_version.py tag "$TAG")"
+          # The release's copy of the template defaults PackageVersion to the release, so it deploys
+          # that version with no parameter; the one in the repository has no default.
+          python3 scripts/release_version.py render-template \
+            deploy/cloudformation/sfdc-run-events.yaml dist/sfdc-run-events.yaml "$version"
+          python3 scripts/release_version.py check-template dist/sfdc-run-events.yaml "$version"
+          diff deploy/cloudformation/sfdc-run-events.yaml dist/sfdc-run-events.yaml || true
+          uvx cfn-lint==1.60.1 dist/sfdc-run-events.yaml
+          # Both zips, and only those, for this version; their SHA-256 files match.
+          python3 scripts/release_version.py check-zip dist/*.zip "$version"
+          test "$(find dist -name '*.zip' | wc -l)" -eq 2
+          (cd dist && sha256sum -c ./*.sha256 && sha256sum sfdc-run-events.yaml > sfdc-run-events.yaml.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          retention-days: 7
+
+  publish:
+    name: Attach to the release
+    if: github.event_name == 'push'
+    needs: [announce, assets]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -73,34 +166,26 @@ jobs:
           path: src
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: zip-*
+          name: release-assets
           path: dist
-          merge-multiple: true
-      - name: Check the SHA-256 files
-        working-directory: dist
-        run: sha256sum -c ./*.sha256
-      - name: Create the release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/sfdc-run-events.yaml
+      - name: Attach the files
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          {
-            echo "Deployment zips for the Salesforce Data Cloud run-events collector ${TAG}."
-            echo "See docs/deployment.md to deploy or upgrade. SHA-256:"
-            echo
-            echo '```'
-            cat dist/*.sha256
-            echo '```'
-          } > notes.md
-          files=(dist/*.zip dist/*.sha256 src/deploy/cloudformation/sfdc-run-events.yaml)
+          files=(dist/*.zip dist/*.zip.sha256 dist/sfdc-run-events.yaml)
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # A draft until the attestation exists; published in the last step.
+            # A tag pushed without a release: a draft until its files are attached, published below.
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "$TAG" --notes-file notes.md "${files[@]}"
-            exit 0
+              --title "$TAG" --generate-notes
           fi
-          # Re-run: never replace a file the release already has. Upload missing files only, and
-          # stop if a file this run built differs from the one already published.
+          # Never replace a file the release already has (a re-run, or files attached by hand).
+          # Upload missing files only, and stop if a file this run built differs from the one there.
           existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           mkdir -p published
           for f in "${files[@]}"; do
@@ -110,14 +195,44 @@ jobs:
             else
               gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir published
               cmp "published/$name" "$f" \
-                || { echo "::error::$name differs from the published one; not changing the release"; exit 1; }
+                || { echo "::error::$name differs from the one on the release; not changing the release"; exit 1; }
             fi
           done
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*.zip
-      - name: Publish the release
+      - name: Notes and publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+        run: |
+          # Keeps the notes written or generated for the release; replaces the status notice and
+          # appends the checksums.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > body.md
+          python3 src/scripts/release_version.py notes body.md "done" \
+            dist/*.zip.sha256 dist/sfdc-run-events.yaml.sha256 > notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+
+  failed:
+    name: Mark the release as failed
+    if: failure() && github.event_name == 'push'
+    needs: [announce, build, assets, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Warning on the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A draft (or no release) is invisible to customers; a published one gets a warning that
+          # stays until a re-run succeeds. The failed run itself is what the publisher sees.
+          info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body 2>/dev/null)" || exit 0
+          if [ "$(jq -r '.isDraft' <<<"$info")" = "true" ]; then exit 0; fi
+          jq -r '.body // ""' <<<"$info" > body.md
+          python3 scripts/release_version.py notes body.md failed > notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

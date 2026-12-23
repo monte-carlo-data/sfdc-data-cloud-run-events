@@ -8,6 +8,7 @@
 !deploy/container/runtime-client.lock
 !deploy/container/tidy.py
 !deploy/container/python_link.py
+!scripts/release_version.py
 !LICENSE
 !NOTICE
 **/__pycache__
