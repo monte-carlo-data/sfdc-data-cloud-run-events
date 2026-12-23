@@ -177,7 +177,7 @@ def test_a_pinned_release_is_found(tmp_path, line):
 
 def test_placeholders_and_prose_are_not_pins(tmp_path):
     text = (
-        "sfdc-run-events:0.0.0-dev-arm64\nVERSION=<version>\ngit checkout v<version>\nsfdc-run-events-<version>-arm64.zip\n"
+        "sfdc-run-events:0.0.0-dev-arm64\nPYTHON_VERSION=3.12.4\nVERSION=<version>\ngit checkout v<version>\nsfdc-run-events-<version>-arm64.zip\n"
         "The module of 0.4.0 and earlier, 0.3.1 and later.\nsfdc-run-events-$VERSION-$ARCH.zip\n"
     )
     root = _repo(tmp_path, {"docs/x.md": text})

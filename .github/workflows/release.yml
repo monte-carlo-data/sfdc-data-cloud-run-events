@@ -231,8 +231,14 @@ jobs:
         run: |
           # A draft (or no release) is invisible to customers; a published one gets a warning that
           # stays until a re-run succeeds. The failed run itself is what the publisher sees.
-          info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body 2>/dev/null)" || exit 0
+          info="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets 2>/dev/null)" || exit 0
           if [ "$(jq -r '.isDraft' <<<"$info")" = "true" ]; then exit 0; fi
+          # A release that already has all six files and its checksums in the notes (a failed re-run
+          # of a release that had succeeded) is complete: leave it as it is.
+          files="$(jq '[.assets[].name | select(test("^sfdc-run-events(-.+-(arm64|x86_64)\\.zip|\\.yaml)(\\.sha256)?$"))] | length' <<<"$info")"
+          if [ "$files" -eq 6 ] && grep -q 'release-workflow-files -->' <<<"$(jq -r '.body // ""' <<<"$info")"; then
+            echo "The release already has all its files; not marking it as failed."; exit 0
+          fi
           jq -r '.body // ""' <<<"$info" > body.md
           python3 scripts/release_version.py notes body.md failed > notes.md
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

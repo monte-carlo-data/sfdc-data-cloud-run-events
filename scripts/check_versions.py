@@ -36,7 +36,7 @@ PIN_PATTERNS = [
     rf"\bgit checkout v{V}",
     rf"\bpackage_version\s*=\s*\"{V}\"",
     rf"\bPackageVersion=\"?{V}",
-    rf"VERSION=\"?{V}",  # also SFDC_RUN_EVENTS_VERSION= (the container build argument)
+    rf"\b(?:SFDC_RUN_EVENTS_)?VERSION=\"?{V}",  # also the container build argument
 ]
 # This checker and its tests hold pin-shaped text on purpose.
 NOT_SCANNED = {"scripts/check_versions.py", "tests/test_release_version.py"}
