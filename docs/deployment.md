@@ -1230,8 +1230,8 @@ edited `checkpoint.json`). The channel is then read again from its oldest kept e
 hours of its events, which count against the org's event delivery allocation (see
 [Salesforce API and event usage](#salesforce-api-and-event-usage)) and are sent to Monte Carlo again.
 A run sent again with the same id is updated in Monte Carlo, not duplicated. A Data Graph or Search
-Index run whose opening event Salesforce no longer keeps can be sent with a different id and so
-appear as a second run.
+Index run that had already finished, and whose opening event Salesforce no longer keeps, can be sent
+with a different id and so appear as a second run.
 
 When the channel had been read to its end within the last 48 hours, the collector tells these events
 from new ones by their creation time against the saved `read_at`, logs `re-read events already
