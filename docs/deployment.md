@@ -404,7 +404,7 @@ terraform apply
 `package_version` is required and has no default: set it to the release in the module's `?ref=`,
 so the module and the zip are the same release, and an upgrade is always a change you make. The
 module of 0.4.0 and earlier defaulted it to its own release; with a later module, a configuration
-that doesn't set it fails at `terraform plan` with `No value for required variable`.
+that doesn't set it fails at `terraform plan` with `Missing required argument`.
 
 Requirements: Terraform 1.5 or later, AWS provider 6.0 or later, and `bash`, `curl`, `python3` and
 `sha256sum` or `shasum` on the machine running Terraform (used to download and check the zip).
