@@ -321,7 +321,8 @@ deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy t
 
 The template has the same file name in every release. Keep each version in a folder of its own, as
 below, so a later download doesn't overwrite the template you need to
-[roll back](#roll-back-to-a-previous-version) or [pause](#pause-and-resume).
+[roll back](#roll-back-to-a-previous-version) or [pause](#pause-and-resume). Run this from the
+folder that holds them all, not from inside another version's folder:
 
 ```bash
 VERSION=<version>     # the release to deploy, without the v (the tag v1.2.3 is version 1.2.3)
@@ -338,9 +339,10 @@ sha256sum -c "sfdc-run-events-$VERSION-$ARCH.zip.sha256"    # macOS: shasum -a 2
 sha256sum -c sfdc-run-events.yaml.sha256                    # 0.4.1 and later
 ```
 
-Go on only if each check prints `OK`. To also check that this repository's release workflow built
-both files, run the `gh attestation verify` commands in [Verify a release](#verify-a-release). Then
-copy the zip to your bucket:
+Go on only if each check prints `OK`. For 0.4.0 and earlier only the zip's check applies: the
+template has no `.sha256` file, so its download and its check fail. To also check that this
+repository's release workflow built the files, run the `gh attestation verify` commands in
+[Verify a release](#verify-a-release). Then copy the zip to your bucket:
 
 ```bash
 aws s3 cp "sfdc-run-events-$VERSION-$ARCH.zip" "s3://$BUCKET/sfdc-run-events-$VERSION-$ARCH.zip"
@@ -431,8 +433,8 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
   package_sha256 = "<expected SHA-256>"
 ```
 
-The module checks the zip's SHA-256, not its attestation. To check that too, download the zip, verify
-it as in [Verify a release](#verify-a-release), and set `package_path` to it.
+The module checks the zip's SHA-256, not its attestation. To check that too, download the zip,
+verify it as in [Verify a release](#verify-a-release), and set `package_path` to it.
 
 The download happens during `terraform plan`, into the module's folder, and `terraform apply`
 reads the file from there. If your pipeline runs plan and apply in different working directories
@@ -631,8 +633,8 @@ that version, so mixing releases can leave an alarm that never fires.
 ### Upgrade with CloudFormation
 
 Download the new zip and template into a folder of their own, check them and copy the zip to your
-bucket as in [Deploy with CloudFormation](#deploy-with-cloudformation). Keep the folder of the version
-you run now, and leave its zip in your bucket, so you can roll back.
+bucket as in [Deploy with CloudFormation](#deploy-with-cloudformation). Keep the folder of the
+version you run now, and leave its zip in your bucket, so you can roll back.
 
 Then look at the stack's current parameters and tags:
 
@@ -641,7 +643,7 @@ aws cloudformation describe-stacks --stack-name mc-sfdc-run-events \
   --query 'Stacks[0].{Parameters:Parameters,Tags:Tags}'
 ```
 
-Two things to add to the `deploy` command below, if they apply to your stack:
+Before you run the `deploy` command below, add to it what applies:
 
 - **It has tags:** pass all of them again, `--tags <key>=<value> <key>=<value>`, on every `deploy`
   (upgrades, rollbacks, pause and resume). A `deploy` without `--tags` removes the stack's tags, also
@@ -649,6 +651,8 @@ Two things to add to the `deploy` command below, if they apply to your stack:
 - **`PackageS3Key` is not empty:** pass the new zip's key as well, `PackageS3Key=<new key>`, after
   `PackageVersion`. `PackageVersion` only builds the default key, so without it the function keeps
   the old code.
+- **You want to review the change first:** add `--no-execute-changeset`, and continue with
+  [Review the change first](#review-the-change-first).
 
 From the new version's folder:
 
@@ -664,29 +668,37 @@ aws cloudformation deploy \
 under a new key (the default file name includes the version): CloudFormation only updates the
 function when the key changes.
 
-**To review the change first,** add `--no-execute-changeset`. `deploy` then only creates a change set
-and prints its ARN. List what it would change, then run it:
+Then [check the new version](#check-an-upgrade-or-a-rollback).
+
+#### Review the change first
+
+With `--no-execute-changeset`, `deploy` only creates a change set and prints its ARN. List what it
+would change:
 
 ```bash
 aws cloudformation describe-change-set --change-set-name <change set ARN> \
   --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output text
+```
+
+What it lists depends on the release. When only the code changed between the two versions, expect
+one line, `Modify Function False`. More lines mean that the new template, or the parameters or tags
+you passed, change other resources too. If the list is what you expect, run the change set:
+
+```bash
 aws cloudformation execute-change-set --change-set-name <change set ARN>
 aws cloudformation wait stack-update-complete --stack-name mc-sfdc-run-events
 ```
 
-What it lists depends on the release. When only the code changed between the two versions, expect one
-line, `Modify Function False`. More lines mean that the new template, or the parameters or tags you
-passed, change other resources too.
-
-Then [check the new version](#check-an-upgrade-or-a-rollback).
+Then [check the version](#check-an-upgrade-or-a-rollback). If you decide not to run it, delete it:
+`aws cloudformation delete-change-set --change-set-name <change set ARN>`.
 
 ### Upgrade with Terraform
 
 Change `package_version`, `package_sha256` and the `?ref=` of the module source to the new release,
 then `terraform init -upgrade` and `terraform apply`, which shows the changes before you confirm
 them. Note the three old values first, or keep them in version control, so you can roll back. If you
-set `package_path` or `package_url`, point it at the new zip too: the module takes the zip from there,
-whatever `package_version` says.
+set `package_path` or `package_url`, point it at the new zip too: the module takes the zip from
+there, whatever `package_version` says.
 
 Upgrading from 0.4.0 or earlier: `package_version` is now required, so set it if your configuration
 relied on the module's default.
@@ -700,9 +712,19 @@ A rollback deploys the previous version's template or module with its zip. Read
 
 **CloudFormation:** use the template in the folder you kept for that version. If you no longer have
 it, it is still attached to that version's release: download it again as in
-[Deploy with CloudFormation](#deploy-with-cloudformation), and copy the zip to your bucket if it isn't
-there any more. The templates of 0.4.0 and earlier have no `.sha256` file and no attestation, so leave
-out those checks for the template; the zips have both.
+[Deploy with CloudFormation](#deploy-with-cloudformation), and copy the zip to your bucket if it
+isn't there any more. The templates of 0.4.0 and earlier have no `.sha256` file and no attestation,
+so leave out those checks for the template; the zips have both.
+
+Before you run the command below, add to it what applies, as in an upgrade
+([Upgrade with CloudFormation](#upgrade-with-cloudformation) shows how to see the stack's tags and
+parameters):
+
+- **The stack has tags:** `--tags` with all of them, or they are removed.
+- **`PackageS3Key` is not empty:** the previous zip's key, `PackageS3Key=<previous key>`, after
+  `PackageVersion`, or the function keeps the new code.
+- **You want to review the change first:** `--no-execute-changeset`, and continue with
+  [Review the change first](#review-the-change-first).
 
 From that version's folder:
 
@@ -714,14 +736,10 @@ aws cloudformation deploy \
   --parameter-overrides PackageVersion=<previous version>
 ```
 
-As in an upgrade, pass the stack's `--tags` again, and if the stack sets its own `PackageS3Key`, also
-pass the previous zip's key (`PackageS3Key=<previous key>`): without it the function keeps the new
-code.
-
 **Terraform:** set `package_version`, `package_sha256` and the `?ref=` back to the previous release
-(and `package_path` or `package_url`, if you set them), then `terraform init` and `terraform apply`.
-First remove the inputs that the older module doesn't have, if you set them, or Terraform refuses them
-with `Unsupported argument`:
+(and `package_path` or `package_url`, if you set them), then `terraform init -upgrade` and
+`terraform apply`. First remove the inputs that the older module doesn't have, if you set them, or
+Terraform refuses them with `Unsupported argument`:
 
 - 0.3.1 and earlier: `subnet_ids` and `security_group_ids`;
 - 0.2.1 and earlier: also `token_check_after_silence_seconds` and `token_check_interval_seconds`.
@@ -730,10 +748,10 @@ Then [check the version](#check-an-upgrade-or-a-rollback).
 
 ### Check an upgrade or a rollback
 
-1. Every log line the collector writes has the running version in its `version` field. Wait for the
-   next run or two, then look for the version you deployed. A run that started before the switch can
-   still log the other version. If several collectors share the log group, look at the lines whose
-   `extra.lambda_function` is the function you changed.
+1. Every log line the collector writes has the running version in its `version` field, without the
+   v. Wait for the next run or two, then look for the version you deployed. A run that started
+   before the switch can still log the other version. If several collectors share the log group,
+   look at the lines whose `extra.lambda_function` is the function you changed.
 
    ```bash
    aws logs tail /montecarlo/sfdc-run-events --since 5m --filter-pattern '"invocation summary"'
@@ -1153,7 +1171,9 @@ under a new tag and point the function at the new digest (`ImageUri` / `image_ur
 `aws lambda update-function-code --function-name <name> --image-uri <repository URI>@sha256:<digest>`).
 Lambda resolves a tag to a digest when you deploy, so pushing to an existing tag doesn't update the
 function. Apply the new release's template or module changes to your copy too. Roll back by
-deploying the previous digest. Rebuild the same way when you update your base image.
+deploying the previous digest. After either, check the running version as in
+[Check an upgrade or a rollback](#check-an-upgrade-or-a-rollback). Rebuild the same way when you
+update your base image.
 
 ## Remove it
 
