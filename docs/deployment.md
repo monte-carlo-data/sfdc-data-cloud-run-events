@@ -646,8 +646,8 @@ aws cloudformation describe-stacks --stack-name mc-sfdc-run-events \
 Before you run the `deploy` command below, add to it what applies:
 
 - **It has tags:** pass all of them again, `--tags <key>=<value> <key>=<value>`, on every `deploy`
-  (upgrades, rollbacks, pause and resume). A `deploy` without `--tags` removes the stack's tags, also
-  from its resources.
+  (upgrades, rollbacks, pause and resume). A `deploy` without `--tags` can remove the stack's tags,
+  also from its resources.
 - **`PackageS3Key` is not empty:** pass the new zip's key as well, `PackageS3Key=<new key>`, after
   `PackageVersion`. `PackageVersion` only builds the default key, so without it the function keeps
   the old code.
@@ -710,6 +710,18 @@ Then [check the new version](#check-an-upgrade-or-a-rollback).
 A rollback deploys the previous version's template or module with its zip. Read
 [what a rollback changes](#what-a-rollback-changes) first.
 
+Older versions don't have all the inputs:
+
+| Rolling back to | CloudFormation parameters it doesn't have | Terraform inputs it doesn't have |
+|---|---|---|
+| 0.3.1 or earlier | `SubnetIds`, `SecurityGroupIds` | `subnet_ids`, `security_group_ids` |
+| 0.2.1 or earlier | also `TokenCheckAfterSilenceSeconds`, `TokenCheckIntervalSeconds` | also `token_check_after_silence_seconds`, `token_check_interval_seconds` |
+
+With Terraform, remove them from your configuration first if you set them, or it fails with
+`Unsupported argument`. With CloudFormation you don't have to: `aws cloudformation deploy` ignores
+parameters the template doesn't have, without an error. Either way the older version runs without
+those settings. When you upgrade again later, set them again, or the defaults apply.
+
 **CloudFormation:** use the template in the folder you kept for that version. If you no longer have
 it, it is still attached to that version's release: download it again as in
 [Deploy with CloudFormation](#deploy-with-cloudformation), and copy the zip to your bucket if it
@@ -720,7 +732,7 @@ Before you run the command below, add to it what applies, as in an upgrade
 ([Upgrade with CloudFormation](#upgrade-with-cloudformation) shows how to see the stack's tags and
 parameters):
 
-- **The stack has tags:** `--tags` with all of them, or they are removed.
+- **The stack has tags:** `--tags` with all of them. Without it, the stack may not keep them.
 - **`PackageS3Key` is not empty:** the previous zip's key, `PackageS3Key=<previous key>`, after
   `PackageVersion`, or the function keeps the new code.
 - **You want to review the change first:** `--no-execute-changeset`, and continue with
@@ -738,11 +750,7 @@ aws cloudformation deploy \
 
 **Terraform:** set `package_version`, `package_sha256` and the `?ref=` back to the previous release
 (and `package_path` or `package_url`, if you set them), then `terraform init -upgrade` and
-`terraform apply`. First remove the inputs that the older module doesn't have, if you set them, or
-Terraform refuses them with `Unsupported argument`:
-
-- 0.3.1 and earlier: `subnet_ids` and `security_group_ids`;
-- 0.2.1 and earlier: also `token_check_after_silence_seconds` and `token_check_interval_seconds`.
+`terraform apply`. First remove the inputs in the table above that the older module doesn't have.
 
 Then [check the version](#check-an-upgrade-or-a-rollback).
 
@@ -783,7 +791,8 @@ Pausing stops the schedule; nothing runs and nothing is read from Salesforce.
 
 Keep the template file of the version you deployed: the CloudFormation commands below deploy the
 template you give them, so pausing with a newer template file would also upgrade the stack. If the
-stack has tags, add the same `--tags` to these commands too, or they are removed.
+stack has tags, add the same `--tags` to these commands too: without it, the stack may not keep
+them.
 
 - CloudFormation: `aws cloudformation deploy --stack-name mc-sfdc-run-events --template-file sfdc-run-events.yaml --capabilities CAPABILITY_IAM --parameter-overrides ScheduleState=DISABLED`
 - Terraform: set `schedule_enabled = false` and apply.
