@@ -674,9 +674,9 @@ aws cloudformation execute-change-set --change-set-name <change set ARN>
 aws cloudformation wait stack-update-complete --stack-name mc-sfdc-run-events
 ```
 
-When only the code changed between the two versions, the list has one line, `Modify Function False`,
-and the update takes about 20 seconds. More lines mean that the new template, or the parameters or
-tags you passed, change other resources too.
+What it lists depends on the release. When only the code changed between the two versions, expect one
+line, `Modify Function False`. More lines mean that the new template, or the parameters or tags you
+passed, change other resources too.
 
 Then [check the new version](#check-an-upgrade-or-a-rollback).
 
@@ -720,8 +720,11 @@ code.
 
 **Terraform:** set `package_version`, `package_sha256` and the `?ref=` back to the previous release
 (and `package_path` or `package_url`, if you set them), then `terraform init` and `terraform apply`.
-Remove the inputs that the older module doesn't have, such as `subnet_ids` and `security_group_ids`
-for 0.3.1 and earlier: Terraform refuses them with `Unsupported argument`.
+First remove the inputs that the older module doesn't have, if you set them, or Terraform refuses them
+with `Unsupported argument`:
+
+- 0.3.1 and earlier: `subnet_ids` and `security_group_ids`;
+- 0.2.1 and earlier: also `token_check_after_silence_seconds` and `token_check_interval_seconds`.
 
 Then [check the version](#check-an-upgrade-or-a-rollback).
 
