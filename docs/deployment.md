@@ -319,17 +319,30 @@ Each release on the [Releases page](https://github.com/monte-carlo-data/sfdc-dat
 has the template (`sfdc-run-events.yaml`) and one zip per architecture. CloudFormation can only
 deploy a Lambda zip from an S3 bucket in the same region as the stack, so copy the zip there first.
 
+The template has the same file name in every release. Keep each version in a folder of its own, as
+below, so a later download doesn't overwrite the template you need to
+[roll back](#roll-back-to-a-previous-version) or [pause](#pause-and-resume).
+
 ```bash
 VERSION=<version>     # the release to deploy, without the v (the tag v1.2.3 is version 1.2.3)
 ARCH=arm64            # or x86_64
 BUCKET=<a bucket of yours in the target region>
 BASE=https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/releases/download/v$VERSION
 
+mkdir -p "sfdc-run-events-$VERSION" && cd "sfdc-run-events-$VERSION"
 curl -fLO "$BASE/sfdc-run-events-$VERSION-$ARCH.zip"
 curl -fLO "$BASE/sfdc-run-events-$VERSION-$ARCH.zip.sha256"
 curl -fLO "$BASE/sfdc-run-events.yaml"
+curl -fLO "$BASE/sfdc-run-events.yaml.sha256"               # 0.4.1 and later
 sha256sum -c "sfdc-run-events-$VERSION-$ARCH.zip.sha256"    # macOS: shasum -a 256 -c ...
+sha256sum -c sfdc-run-events.yaml.sha256                    # 0.4.1 and later
+```
 
+Go on only if each check prints `OK`. To also check that this repository's release workflow built
+both files, run the `gh attestation verify` commands in [Verify a release](#verify-a-release). Then
+copy the zip to your bucket:
+
+```bash
 aws s3 cp "sfdc-run-events-$VERSION-$ARCH.zip" "s3://$BUCKET/sfdc-run-events-$VERSION-$ARCH.zip"
 ```
 
@@ -417,6 +430,9 @@ set `package_path` to its local path. Nothing is downloaded then; if you also se
   package_path   = "${path.root}/sfdc-run-events-<version>-arm64.zip"
   package_sha256 = "<expected SHA-256>"
 ```
+
+The module checks the zip's SHA-256, not its attestation. To check that too, download the zip, verify
+it as in [Verify a release](#verify-a-release), and set `package_path` to it.
 
 The download happens during `terraform plan`, into the module's folder, and `terraform apply`
 reads the file from there. If your pipeline runs plan and apply in different working directories
@@ -609,8 +625,32 @@ Release notes on the [Releases page](https://github.com/monte-carlo-data/sfdc-da
 say what changed. Upgrading replaces the function code; the collector continues from its saved
 position, so no runs are lost.
 
-**CloudFormation:** download the new zip and template, check the checksum and copy the zip to your
-bucket as in [Deploy with CloudFormation](#deploy-with-cloudformation), then:
+Use the template or module and the zip of the same release: the alarms read the log lines of
+that version, so mixing releases can leave an alarm that never fires.
+
+### Upgrade with CloudFormation
+
+Download the new zip and template into a folder of their own, check them and copy the zip to your
+bucket as in [Deploy with CloudFormation](#deploy-with-cloudformation). Keep the folder of the version
+you run now, and leave its zip in your bucket, so you can roll back.
+
+Then look at the stack's current parameters and tags:
+
+```bash
+aws cloudformation describe-stacks --stack-name mc-sfdc-run-events \
+  --query 'Stacks[0].{Parameters:Parameters,Tags:Tags}'
+```
+
+Two things to add to the `deploy` command below, if they apply to your stack:
+
+- **It has tags:** pass all of them again, `--tags <key>=<value> <key>=<value>`, on every `deploy`
+  (upgrades, rollbacks, pause and resume). A `deploy` without `--tags` removes the stack's tags, also
+  from its resources.
+- **`PackageS3Key` is not empty:** pass the new zip's key as well, `PackageS3Key=<new key>`, after
+  `PackageVersion`. `PackageVersion` only builds the default key, so without it the function keeps
+  the old code.
+
+From the new version's folder:
 
 ```bash
 aws cloudformation deploy \
@@ -620,33 +660,96 @@ aws cloudformation deploy \
   --parameter-overrides PackageVersion=<new version>
 ```
 
-`deploy` keeps every parameter you don't list at its current value. If you deployed with your own
-`PackageS3Key`, pass the new zip's key as well (`PackageS3Key=<new key>`): `PackageVersion` only
-builds the default key, so without it the function keeps the old code. Always upload a new version
+`deploy` keeps every parameter you don't list at its current value. Always upload a new version
 under a new key (the default file name includes the version): CloudFormation only updates the
 function when the key changes.
 
-If you created the stack with `--tags`, pass the same `--tags` on every later `deploy` (upgrades,
-pause and resume): a `deploy` without `--tags` removes the stack's tags from its resources.
+**To review the change first,** add `--no-execute-changeset`. `deploy` then only creates a change set
+and prints its ARN. List what it would change, then run it:
 
-**Terraform:** change `package_version`, `package_sha256` and the `?ref=` of the module source to
-the new release, then `terraform init -upgrade` and `terraform apply`. Upgrading from 0.4.0 or
-earlier: `package_version` is now required, so set it if your configuration relied on the module's
-default.
+```bash
+aws cloudformation describe-change-set --change-set-name <change set ARN> \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output text
+aws cloudformation execute-change-set --change-set-name <change set ARN>
+aws cloudformation wait stack-update-complete --stack-name mc-sfdc-run-events
+```
 
-Use the template or module and the zip of the same release: the alarms read the log lines of
-that version, so mixing releases can leave an alarm that never fires.
+When only the code changed between the two versions, the list has one line, `Modify Function False`,
+and the update takes about 20 seconds. More lines mean that the new template, or the parameters or
+tags you passed, change other resources too.
 
-**Rolling back** is the same procedure with the previous version. Before you upgrade, keep the
-previous version's template (or module `?ref=`) and leave its zip in your bucket under its key, so
-you can deploy them again. Every release so far saves `"version": 1` in `checkpoint.json` and can
-continue from the state another saved, with two differences from 0.3.1 on, the first release that
-skips invalid runs. Rolled back from 0.3.1 to 0.3.0 or earlier, the collector drops the list of
-skipped runs, so a skipped run that is read again is pushed again, rejected again, and holds pushing
-back as before; and a push stall recorded by 0.3.1 or later can clear at the next run that reads, so
-the push-stalled alarm can clear before the stalled runs are pushed (they are still retried). The
-other way, a stall recorded by an earlier version clears only when a push is accepted, Salesforce no
-longer keeps the saved position, or that event type is no longer collected.
+Then [check the new version](#check-an-upgrade-or-a-rollback).
+
+### Upgrade with Terraform
+
+Change `package_version`, `package_sha256` and the `?ref=` of the module source to the new release,
+then `terraform init -upgrade` and `terraform apply`, which shows the changes before you confirm
+them. Note the three old values first, or keep them in version control, so you can roll back. If you
+set `package_path` or `package_url`, point it at the new zip too: the module takes the zip from there,
+whatever `package_version` says.
+
+Upgrading from 0.4.0 or earlier: `package_version` is now required, so set it if your configuration
+relied on the module's default.
+
+Then [check the new version](#check-an-upgrade-or-a-rollback).
+
+### Roll back to a previous version
+
+A rollback deploys the previous version's template or module with its zip. Read
+[what a rollback changes](#what-a-rollback-changes) first.
+
+**CloudFormation:** use the template in the folder you kept for that version. If you no longer have
+it, it is still attached to that version's release: download it again as in
+[Deploy with CloudFormation](#deploy-with-cloudformation), and copy the zip to your bucket if it isn't
+there any more. The templates of 0.4.0 and earlier have no `.sha256` file and no attestation, so leave
+out those checks for the template; the zips have both.
+
+From that version's folder:
+
+```bash
+aws cloudformation deploy \
+  --stack-name mc-sfdc-run-events \
+  --template-file sfdc-run-events.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides PackageVersion=<previous version>
+```
+
+As in an upgrade, pass the stack's `--tags` again, and if the stack sets its own `PackageS3Key`, also
+pass the previous zip's key (`PackageS3Key=<previous key>`): without it the function keeps the new
+code.
+
+**Terraform:** set `package_version`, `package_sha256` and the `?ref=` back to the previous release
+(and `package_path` or `package_url`, if you set them), then `terraform init` and `terraform apply`.
+Remove the inputs that the older module doesn't have, such as `subnet_ids` and `security_group_ids`
+for 0.3.1 and earlier: Terraform refuses them with `Unsupported argument`.
+
+Then [check the version](#check-an-upgrade-or-a-rollback).
+
+### Check an upgrade or a rollback
+
+1. Every log line the collector writes has the running version in its `version` field. Wait for the
+   next run or two, then look for the version you deployed. A run that started before the switch can
+   still log the other version.
+
+   ```bash
+   aws logs tail /montecarlo/sfdc-run-events --since 5m --filter-pattern '"invocation summary"'
+   ```
+
+2. In the same lines, `extra.summary.status` should be `ok`: see
+   [Check that it works](#check-that-it-works).
+3. To check the code itself, compare the function's code hash with the zip: see
+   [Check what is deployed](#check-what-is-deployed).
+
+### What a rollback changes
+
+Every release so far saves `"version": 1` in `checkpoint.json` and can continue from the state
+another saved, with two differences from 0.3.1 on, the first release that skips invalid runs. Rolled
+back from 0.3.1 to 0.3.0 or earlier, the collector drops the list of skipped runs, so a skipped run
+that is read again is pushed again, rejected again, and holds pushing back as before; and a push
+stall recorded by 0.3.1 or later can clear at the next run that reads, so the push-stalled alarm can
+clear before the stalled runs are pushed (they are still retried). The other way, a stall recorded
+by an earlier version clears only when a push is accepted, Salesforce no longer keeps the saved
+position, or that event type is no longer collected.
 
 The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
 rolling back to them takes it out of the VPC, and its network interfaces can be left behind: see
@@ -657,7 +760,8 @@ rolling back to them takes it out of the VPC, and its network interfaces can be 
 Pausing stops the schedule; nothing runs and nothing is read from Salesforce.
 
 Keep the template file of the version you deployed: the CloudFormation commands below deploy the
-template you give them, so pausing with a newer template file would also upgrade the stack.
+template you give them, so pausing with a newer template file would also upgrade the stack. If the
+stack has tags, add the same `--tags` to these commands too, or they are removed.
 
 - CloudFormation: `aws cloudformation deploy --stack-name mc-sfdc-run-events --template-file sfdc-run-events.yaml --capabilities CAPABILITY_IAM --parameter-overrides ScheduleState=DISABLED`
 - Terraform: set `schedule_enabled = false` and apply.
@@ -679,14 +783,22 @@ command with `--reserved-concurrent-executions 1` (Terraform also restores it on
 ## Verify a release
 
 Every release zip has a `.sha256` file next to it, and a build provenance attestation signed by
-GitHub Actions.
+GitHub Actions. From 0.4.1 on, so does the CloudFormation template, `sfdc-run-events.yaml`. The
+templates of 0.4.0 and earlier have neither: the `.sha256` download fails with a 404, and
+`gh attestation verify` fails for them.
 
 ```bash
-sha256sum -c sfdc-run-events-<version>-arm64.zip.sha256        # Linux
-shasum -a 256 -c sfdc-run-events-<version>-arm64.zip.sha256    # macOS
+# On macOS: shasum -a 256 -c ...
+sha256sum -c sfdc-run-events-<version>-arm64.zip.sha256
+sha256sum -c sfdc-run-events.yaml.sha256                       # 0.4.1 and later
 
 # Proves the zip was built by this repository's release workflow:
 gh attestation verify sfdc-run-events-<version>-arm64.zip \
+  --repo monte-carlo-data/sfdc-data-cloud-run-events \
+  --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
+
+# The same for the template (0.4.1 and later):
+gh attestation verify sfdc-run-events.yaml \
   --repo monte-carlo-data/sfdc-data-cloud-run-events \
   --signer-workflow monte-carlo-data/sfdc-data-cloud-run-events/.github/workflows/release.yml
 ```
@@ -700,7 +812,8 @@ exits with status 0.
 The command downloads the attestation from `api.github.com` and the Sigstore trust root from
 `*.sigstore.dev` (for example `tuf-repo-cdn.sigstore.dev`), so it needs outbound HTTPS to both.
 Without it, it fails with an error such as `failed to create TUF client`. If your network blocks
-those hosts, download both files on a machine that can reach them and verify offline:
+those hosts, download both files on a machine that can reach them and verify offline. For the
+template, run the same commands with `sfdc-run-events.yaml` in place of the zip:
 
 ```bash
 # On a connected machine: writes sha256:<digest of the zip>.jsonl, and the trust root
@@ -714,8 +827,9 @@ gh attestation verify sfdc-run-events-<version>-arm64.zip \
   --bundle "sha256:<digest of the zip>.jsonl" --custom-trusted-root trusted_root.jsonl
 ```
 
-To check what is deployed, compare the function's code hash with the zip. Lambda reports the
-SHA-256 in base64:
+### Check what is deployed
+
+Compare the function's code hash with the zip. Lambda reports the SHA-256 in base64:
 
 ```bash
 aws lambda get-function-configuration --function-name mc-sfdc-run-events --query CodeSha256 --output text
