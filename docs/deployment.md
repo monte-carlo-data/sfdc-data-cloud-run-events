@@ -729,7 +729,8 @@ Then [check the version](#check-an-upgrade-or-a-rollback).
 
 1. Every log line the collector writes has the running version in its `version` field. Wait for the
    next run or two, then look for the version you deployed. A run that started before the switch can
-   still log the other version.
+   still log the other version. If several collectors share the log group, look at the lines whose
+   `extra.lambda_function` is the function you changed.
 
    ```bash
    aws logs tail /montecarlo/sfdc-run-events --since 5m --filter-pattern '"invocation summary"'
