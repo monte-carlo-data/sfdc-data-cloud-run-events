@@ -22,7 +22,7 @@ Each [release](https://github.com/monte-carlo-data/sfdc-data-cloud-run-events/re
   `NOTICE`);
 - a `.sha256` file for each zip, and a GitHub build provenance attestation;
 - `sfdc-run-events.yaml`, the CloudFormation template for that version (its `PackageVersion`
-  defaults to the release), with a `.sha256` and a build provenance attestation too.
+  defaults to the release), from 0.4.1 on with a `.sha256` and a build provenance attestation too.
 
 The Terraform module is in [`deploy/terraform`](deploy/terraform); reference it at a release tag
 and set `package_version` to the same release (it is required).
