@@ -738,10 +738,12 @@ parameters):
 - **You want to review the change first:** `--no-execute-changeset`, and continue with
   [Review the change first](#review-the-change-first).
 
-From that version's folder:
+Change to that version's folder first: after an upgrade the shell is still in the new version's
+folder, and the command would deploy the new template again. If you are somewhere else, use the path
+of that folder in the `cd`.
 
 ```bash
-aws cloudformation deploy \
+cd "../sfdc-run-events-<previous version>" && aws cloudformation deploy \
   --stack-name mc-sfdc-run-events \
   --template-file sfdc-run-events.yaml \
   --capabilities CAPABILITY_IAM \
@@ -762,7 +764,7 @@ Then [check the version](#check-an-upgrade-or-a-rollback).
    look at the lines whose `extra.lambda_function` is the function you changed.
 
    ```bash
-   aws logs tail /montecarlo/sfdc-run-events --since 5m --filter-pattern '"invocation summary"'
+   aws logs tail /montecarlo/sfdc-run-events --follow --filter-pattern '"invocation summary"'
    ```
 
 2. In the same lines, `extra.summary.status` should be `ok`: see
@@ -790,9 +792,9 @@ rolling back to them takes it out of the VPC, and its network interfaces can be 
 Pausing stops the schedule; nothing runs and nothing is read from Salesforce.
 
 Keep the template file of the version you deployed: the CloudFormation commands below deploy the
-template you give them, so pausing with a newer template file would also upgrade the stack. If the
-stack has tags, add the same `--tags` to these commands too: without it, the stack may not keep
-them.
+template you give them, so pausing with a newer template file would also upgrade the stack. Run
+them from the folder of the version that is deployed now (`sfdc-run-events-<version>`). If the stack
+has tags, add the same `--tags` to these commands too: without it, the stack may not keep them.
 
 - CloudFormation: `aws cloudformation deploy --stack-name mc-sfdc-run-events --template-file sfdc-run-events.yaml --capabilities CAPABILITY_IAM --parameter-overrides ScheduleState=DISABLED`
 - Terraform: set `schedule_enabled = false` and apply.
