@@ -507,13 +507,16 @@ status `ok`.
 ### Leave the VPC
 
 After the function leaves the VPC, Lambda deletes the function's network interfaces, using the
-function's role. That usually takes up to about 20 minutes. By default the role loses its EC2
-permissions in the same update that takes the function out, before Lambda is done, so the interfaces
-are left behind, and they block deleting the subnets and security groups they use. To avoid that,
-leave in two deployments and keep the permissions in the first one:
+function's role. That can take about 20 minutes. By default the role loses its EC2 permissions in
+the same update that takes the function out, before Lambda is done, so the interfaces are left
+behind, and they block deleting the subnets and security groups they use. To avoid that, leave in
+two deployments and keep the permissions in the first one:
 
 1. Empty both VPC values and set `KeepVpcPermissions` / `keep_vpc_permissions` to true, in the same
-   deployment. If you run 0.4.1 or earlier, use a later version's template or module for it.
+   deployment. If you run 0.4.1 or earlier, use a later version's template or module for it. From
+   then on the runs reach Salesforce and Monte Carlo from outside your VPC. If you don't want that,
+   for example because you are about to remove the deployment, also [pause](#pause-and-resume) in
+   this deployment: `ScheduleState=DISABLED` / `schedule_enabled = false`.
 
    ```bash
    aws cloudformation deploy ... --parameter-overrides ... \
@@ -536,13 +539,14 @@ leave in two deployments and keep the permissions in the first one:
    ```
 
    Run it again after a few minutes until it returns nothing, or only interfaces of other Lambda
-   functions in these subnets. Until then, don't delete the stack, run `terraform destroy` or roll
-   back to 0.4.1 or earlier: each removes the permissions too early.
+   functions. Until then, don't delete the stack, run `terraform destroy` or roll back to 0.4.1 or
+   earlier: each removes the permissions too early.
 
-   If an interface is still there after 30 minutes, look at its type, the second column. With
-   `lambda`, another function with the same subnets and security groups still uses it, even if the
-   description names this function: leave it. With `interface`,
-   [delete it by hand](#delete-interfaces-left-behind).
+   The description names the function an interface was created for, and the second column is its
+   type. If one that names this function is still there after 30 minutes:
+
+   - `lambda`: another function with the same subnets and security groups still uses it. Leave it.
+   - `interface`: Lambda left it behind. [Delete it by hand](#delete-interfaces-left-behind).
 3. Deploy again with `KeepVpcPermissions=false`, or without `keep_vpc_permissions`, to remove the
    EC2 permissions from the role. `aws cloudformation deploy` keeps the value `true` until you change
    it.
@@ -819,8 +823,8 @@ position, or that event type is no longer collected.
 
 The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
 rolling back to them takes it out of the VPC and leaves its network interfaces behind. To avoid that,
-[leave the VPC](#leave-the-vpc) with the version you run now, and roll back once the interfaces are
-gone. Otherwise, [delete them by hand](#delete-interfaces-left-behind).
+[leave the VPC](#leave-the-vpc) first, with a version later than 0.4.1 (upgrade to one if you run
+0.4.0 or 0.4.1), and roll back once the interfaces are gone. Otherwise, [delete them by hand](#delete-interfaces-left-behind).
 
 ## Pause and resume
 
@@ -1256,7 +1260,8 @@ are left behind, and until they are deleted, the subnets and security groups the
 deleted. `keep_vpc_permissions` doesn't change that by itself, as the permissions go with the role.
 Either:
 
-- [leave the VPC](#leave-the-vpc) first (steps 1 and 2), then run `terraform destroy` once the
+- [leave the VPC](#leave-the-vpc) first (steps 1 and 2), with `schedule_enabled = false` in the same
+  apply so the function doesn't run outside the VPC meanwhile, then run `terraform destroy` once the
   interfaces are gone; or
 - run `terraform destroy` directly, for example if your AWS policy doesn't allow the function
   outside a VPC, and then [delete the interfaces by hand](#delete-interfaces-left-behind).
