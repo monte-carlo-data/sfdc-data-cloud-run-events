@@ -74,7 +74,7 @@ The CloudFormation template (`deploy/cloudformation/sfdc-run-events.yaml`) and t
 | EventBridge Scheduler schedule | `rate(1 minute)`, no retries; disabling it pauses the collector |
 | S3 bucket for state | Encrypted (SSE-S3), all public access blocked, HTTPS only, versioned (old versions expire after 7 days). Kept when the stack is deleted (CloudFormation); for Terraform, see [Remove it](#remove-it) before running `terraform destroy`. To redeploy without losing the collector's position, pass the kept bucket as `StateBucketName` / `state_bucket_name`. Skipped if you give an existing bucket |
 | CloudWatch log group | `/montecarlo/sfdc-run-events`, retention configurable (30 days by default) |
-| IAM role for the function | Read the two secrets, read and write objects under the state prefix, list the state bucket (so a missing object reads as "not found"; this lets it see the names, not the contents, of every object in that bucket), write to the log group. In a VPC, also create and delete the function's network interfaces. Nothing else |
+| IAM role for the function | Read the two secrets, read and write objects under the state prefix, list the state bucket (so a missing object reads as "not found"; this lets it see the names, not the contents, of every object in that bucket), write to the log group. In a VPC (or while `KeepVpcPermissions` / `keep_vpc_permissions` is true), also create and delete the function's network interfaces. Nothing else |
 | IAM role for the schedule | Invoke this function only |
 | CloudWatch alarms | `<function name>-errors` (the function fails), `<function name>-throttles` (runs couldn't start) and `<function name>-push-stalled` (runs have been waiting to reach Monte Carlo longer than 30 minutes, configurable), optionally notifying an SNS topic |
 | CloudWatch Logs metric filter | Turns the waiting time each run reports into the metric the push-stalled alarm watches |
@@ -448,6 +448,8 @@ checksum check still applies.
 
 The VPC option is in the template and the module of 0.4.0 and later. The template and the module of
 0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
+`KeepVpcPermissions` / `keep_vpc_permissions`, used to [leave the VPC](#leave-the-vpc), came after
+0.4.1.
 
 If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
 security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
@@ -502,36 +504,61 @@ paused and [run it once by hand](#start-paused-and-run-once-by-hand): a run that
 destination fails with a connection error or a timeout instead of an invocation summary with
 status `ok`.
 
-**Leaving the VPC or removing the deployment.** Lambda deletes the function's network interfaces
-after the function leaves the VPC or is deleted, which can take up to 20 minutes, and it uses the
-function's role to do it. When you take the function out of the VPC, both tools remove the role's
-EC2 permissions in that same update, before Lambda is done, so the interfaces are left behind;
-`terraform destroy` does the same, as it deletes the role seconds after the function. Deleting a
-CloudFormation stack is different: CloudFormation waits, up to about 20 minutes, until the
-interfaces are deleted before it deletes the role, if you can call
-`ec2:DescribeNetworkInterfaces`. Interfaces left behind block deleting the subnets or security
-groups they use.
+### Leave the VPC
 
-To take the function out of the VPC, or after `terraform destroy`:
+After the function leaves the VPC, Lambda deletes the function's network interfaces, using the
+function's role. That usually takes up to about 20 minutes. By default the role loses its EC2
+permissions in the same update that takes the function out, before Lambda is done, so the interfaces
+are left behind, and they block deleting the subnets and security groups they use. To avoid that,
+leave in two deployments and keep the permissions in the first one:
 
-1. With the function in the VPC, deploy again with both values empty (skip this step for
-   `terraform destroy`).
-2. Wait 20 minutes. While Lambda still manages an interface its type is `lambda` and it can't be
-   deleted by hand; an interface Lambda has left behind has the type `interface`.
-3. Find the interfaces left behind, in the EC2 console under Network interfaces, or with the
-   function's subnet ids (or `Name=group-id,Values=sg-...` with its security groups):
+1. Empty both VPC values and set `KeepVpcPermissions` / `keep_vpc_permissions` to true, in the same
+   deployment. If you run 0.4.1 or earlier, use a later version's template or module for it.
+
+   ```bash
+   aws cloudformation deploy ... --parameter-overrides ... \
+       SubnetIds= SecurityGroupIds= KeepVpcPermissions=true
+   ```
+
+   ```hcl
+   # subnet_ids and security_group_ids removed
+   keep_vpc_permissions = true
+   ```
+
+2. Wait until Lambda has deleted the interfaces. List them with the subnet ids the function had (or
+   `Name=group-id,Values=sg-...` with its security groups):
 
    ```bash
    aws ec2 describe-network-interfaces \
-       --filters Name=interface-type,Values=interface "Name=description,Values=AWS Lambda VPC ENI-*" \
+       --filters "Name=description,Values=AWS Lambda VPC ENI-*" \
                  Name=subnet-id,Values=subnet-0123456789abcdef0,subnet-0fedcba9876543210 \
-       --query 'NetworkInterfaces[].[NetworkInterfaceId,Status,Description]' --output text
+       --query 'NetworkInterfaces[].[NetworkInterfaceId,InterfaceType,Status,Description]' --output text
    ```
 
-   If it returns nothing yet, wait a few more minutes and run it again. An interface that another
-   function with the same subnets and security groups still uses is kept, and isn't listed.
-4. Delete each one: `aws ec2 delete-network-interface --network-interface-id eni-...`.
-5. Only then delete the subnets or security groups, if you no longer need them.
+   Run it again after a few minutes until it returns nothing, or only interfaces of other Lambda
+   functions in these subnets. One that another function with the same subnets and security groups
+   still uses is kept. Until then, don't delete the stack, run `terraform destroy` or roll back to
+   0.4.1 or earlier: each removes the permissions too early.
+3. Deploy again with `KeepVpcPermissions=false`, or without `keep_vpc_permissions`, to remove the
+   EC2 permissions from the role. `aws cloudformation deploy` keeps the value `true` until you change
+   it.
+
+Outside a VPC the kept permissions are only for Lambda: the role still denies them to the function's
+own code. While the function is in a VPC, the option changes nothing.
+
+### Delete interfaces left behind
+
+Interfaces are left behind when the function left the VPC without `KeepVpcPermissions` /
+`keep_vpc_permissions`, or when `terraform destroy` ran while the function was in the VPC (see
+[Remove it](#remove-it)). Run the command in step 2 above and look at the second column:
+
+- `lambda`: Lambda still manages the interface, and it can't be deleted by hand. For an interface
+  that is left behind, this changes about 20 minutes after the function left the VPC or was
+  deleted.
+- `interface`: Lambda has left it behind. Delete it:
+  `aws ec2 delete-network-interface --network-interface-id eni-...`.
+
+Only then delete the subnets or security groups, if you no longer need them.
 
 ## Write your own infrastructure code
 
@@ -556,7 +583,9 @@ reference, and keep these the same:
   Secrets Manager for a customer managed key), `s3:GetObject` and `s3:PutObject` on the state
   prefix, `s3:ListBucket` on the bucket without a prefix condition (the collector needs "not found"
   for a missing object), `logs:CreateLogStream` and `logs:PutLogEvents` on the log group, and in a
-  VPC the network interface actions above, with the deny for the function's own code.
+  VPC the network interface actions above, with the deny for the function's own code. When the
+  function leaves the VPC, keep them until Lambda has deleted its interfaces
+  ([Leave the VPC](#leave-the-vpc)).
 - **Logs:** the log group `/montecarlo/sfdc-run-events` (the Monte Carlo agent and support look for
   that name), text log format, and a retention period (the templates default to 30 days).
 - **The environment variables** the [README](../README.md#configuration) lists, with `EVENT_TYPES`
@@ -714,7 +743,8 @@ Older versions don't have all the inputs:
 
 | Rolling back to | CloudFormation parameters it doesn't have | Terraform inputs it doesn't have |
 |---|---|---|
-| 0.3.1 or earlier | `SubnetIds`, `SecurityGroupIds` | `subnet_ids`, `security_group_ids` |
+| 0.4.1 or earlier | `KeepVpcPermissions` | `keep_vpc_permissions` |
+| 0.3.1 or earlier | also `SubnetIds`, `SecurityGroupIds` | also `subnet_ids`, `security_group_ids` |
 | 0.2.1 or earlier | also `TokenCheckAfterSilenceSeconds`, `TokenCheckIntervalSeconds` | also `token_check_after_silence_seconds`, `token_check_interval_seconds` |
 
 With Terraform, remove them from your configuration first if you set them, or it fails with
@@ -784,8 +814,9 @@ by an earlier version clears only when a push is accepted, Salesforce no longer 
 position, or that event type is no longer collected.
 
 The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
-rolling back to them takes it out of the VPC, and its network interfaces can be left behind: see
-[Leaving the VPC or removing the deployment](#run-it-in-a-vpc).
+rolling back to them takes it out of the VPC and leaves its network interfaces behind. To avoid that,
+[leave the VPC](#leave-the-vpc) with the version you run now, and roll back once the interfaces are
+gone. Otherwise, [delete them by hand](#delete-interfaces-left-behind).
 
 ## Pause and resume
 
@@ -1167,9 +1198,10 @@ Everything else stays as in the template of the same version: 512 MB, 50 s timeo
 concurrency 1, the log group and `Text` log format, the environment variables, the asynchronous
 invoke configuration and the schedule with no retries, both IAM roles, the state bucket, the metric
 filter and the alarms (see [What gets created](#what-gets-created)). That includes the optional VPC
-settings: `SubnetIds` and `SecurityGroupIds` / `subnet_ids` and `security_group_ids`, the
-function's `VpcConfig` / `vpc_config` and the role's network interface statements work the same for
-an image (see [Run it in a VPC](#run-it-in-a-vpc)). The deployer needs no
+settings: `SubnetIds` and `SecurityGroupIds` / `subnet_ids` and `security_group_ids`,
+`KeepVpcPermissions` / `keep_vpc_permissions`, the function's `VpcConfig` / `vpc_config` and the
+role's network interface statements work the same for an image (see
+[Run it in a VPC](#run-it-in-a-vpc)). The deployer needs no
 `s3:GetObject` on a zip. Lambda can't change an existing function from zip to image: to move,
 create the image function under a new name (or remove the old one first) with the same state
 bucket (`StateBucketName` / `state_bucket_name`), and never run both at once. A new image function
@@ -1212,10 +1244,18 @@ if it holds objects. So choose first:
   the current objects is not enough), then `terraform destroy`.
 
 **In a VPC**, deleting the CloudFormation stack takes up to about 20 minutes longer: CloudFormation
-waits until Lambda has deleted the function's network interfaces. `terraform destroy` doesn't wait
-and deletes the role seconds after the function, so the interfaces are left behind; until they are
-deleted, the subnets and security groups they use can't be deleted. See
-[Leaving the VPC or removing the deployment](#run-it-in-a-vpc) to find and delete them.
+waits until Lambda has deleted the function's network interfaces, if you can call
+`ec2:DescribeNetworkInterfaces`, and only then deletes the role.
+
+`terraform destroy` doesn't wait: it deletes the role seconds after the function, so the interfaces
+are left behind, and until they are deleted, the subnets and security groups they use can't be
+deleted. `keep_vpc_permissions` doesn't change that by itself, as the permissions go with the role.
+Either:
+
+- [leave the VPC](#leave-the-vpc) first (steps 1 and 2), then run `terraform destroy` once the
+  interfaces are gone; or
+- run `terraform destroy` directly, for example if your AWS policy doesn't allow the function
+  outside a VPC, and then [delete the interfaces by hand](#delete-interfaces-left-behind).
 
 ## Salesforce API and event usage
 
@@ -1615,6 +1655,7 @@ with a `level` and a `msg`.
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
 | `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). 0.4.0 and later |
 | `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. 0.4.0 and later |
+| `KeepVpcPermissions` | `keep_vpc_permissions` | `false` | `true` keeps the role's EC2 network interface permissions after the function leaves the VPC, until Lambda has deleted its interfaces (see [Leave the VPC](#leave-the-vpc)). Later than 0.4.1 |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |
 | `LogRetentionDays` | `log_retention_days` | `30` | Log retention |
 | `PushStalledAlarmSeconds` | `push_stalled_alarm_seconds` | `1800` | How long runs may wait to reach Monte Carlo before the push-stalled alarm fires (minimum 300) |

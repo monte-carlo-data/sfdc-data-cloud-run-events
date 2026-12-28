@@ -130,6 +130,26 @@ run "in_a_vpc" {
   }
 }
 
+run "leaving_a_vpc_can_keep_the_ec2_permissions" {
+  command = plan
+
+  variables {
+    keep_vpc_permissions = true
+  }
+
+  assert {
+    condition     = length(aws_lambda_function.this.vpc_config) == 0
+    error_message = "keep_vpc_permissions must not keep the function in a VPC"
+  }
+  assert {
+    condition = toset([
+      for st in data.aws_iam_policy_document.function.statement : "${coalesce(st.effect, "Allow")} ${st.sid}"
+      if startswith(coalesce(st.sid, ""), "VpcNetworkInterfaces")
+    ]) == toset(["Allow VpcNetworkInterfaces", "Deny VpcNetworkInterfacesNotFromCode"])
+    error_message = "with keep_vpc_permissions the role must keep both EC2 network interface statements"
+  }
+}
+
 run "subnets_without_security_groups_are_refused" {
   command = plan
 

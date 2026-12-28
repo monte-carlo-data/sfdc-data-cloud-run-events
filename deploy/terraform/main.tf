@@ -10,6 +10,9 @@ locals {
   notify         = var.alarm_sns_topic_arn != null ? [var.alarm_sns_topic_arn] : []
   use_vpc        = length(var.subnet_ids) > 0 && length(var.security_group_ids) > 0
   function_arn   = "arn:${data.aws_partition.current.partition}:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.function_name}"
+
+  # Stays true after the function leaves the VPC for as long as keep_vpc_permissions is set.
+  grant_vpc_permissions = local.use_vpc || var.keep_vpc_permissions
 }
 
 # State bucket (only when state_bucket_name is not given)
@@ -163,13 +166,15 @@ data "aws_iam_policy_document" "function" {
     resources = ["${local.log_group_arn}:*"]
   }
 
-  # Only in a VPC: Lambda uses the function's role to create and delete its network interfaces in
-  # the subnets. The same EC2 actions as the AWS managed policy AWSLambdaVPCAccessExecutionRole;
-  # EC2 doesn't let them be limited to given subnets for Lambda. When the function leaves the VPC
-  # or is destroyed, Terraform updates or destroys this policy before Lambda has deleted the
-  # interfaces; see "Run it in a VPC" in docs/deployment.md.
+  # Only in a VPC, or with keep_vpc_permissions: Lambda uses the function's role to create and
+  # delete its network interfaces in the subnets. The same EC2 actions as the AWS managed policy
+  # AWSLambdaVPCAccessExecutionRole; EC2 doesn't let them be limited to given subnets for Lambda.
+  # Lambda deletes the interfaces some time after the function leaves the VPC or is destroyed.
+  # keep_vpc_permissions keeps these statements after the function leaves; without it, and on
+  # destroy, they go before Lambda is done and the interfaces are left behind. See "Leave the VPC"
+  # in docs/deployment.md.
   dynamic "statement" {
-    for_each = local.use_vpc ? [1] : []
+    for_each = local.grant_vpc_permissions ? [1] : []
     content {
       sid = "VpcNetworkInterfaces"
       actions = [
@@ -189,7 +194,7 @@ data "aws_iam_policy_document" "function" {
   # for its interfaces. The ARN is built from the name, as the function itself depends on this
   # policy.
   dynamic "statement" {
-    for_each = local.use_vpc ? [1] : []
+    for_each = local.grant_vpc_permissions ? [1] : []
     content {
       sid    = "VpcNetworkInterfacesNotFromCode"
       effect = "Deny"

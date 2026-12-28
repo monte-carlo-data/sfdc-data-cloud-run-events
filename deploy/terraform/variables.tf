@@ -211,6 +211,13 @@ variable "security_group_ids" {
   }
 }
 
+variable "keep_vpc_permissions" {
+  description = "Set to true in the apply that takes the function out of a VPC (subnet_ids and security_group_ids emptied), so its role keeps the EC2 network interface permissions Lambda needs to delete the function's interfaces. Remove it once they are gone; see \"Leave the VPC\" in docs/deployment.md. Changes nothing while the function is in a VPC."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 # Logs and alarms
 
 variable "create_log_group" {
