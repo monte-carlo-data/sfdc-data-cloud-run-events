@@ -88,7 +88,8 @@ MAX_SKIPPED_RUNS = 1000
 # Replay ids Salesforce rejected are remembered per channel, so they are not saved as its position again.
 # As long as skipped runs: by then Salesforce no longer keeps the event, so it cannot come back.
 REJECTED_POSITION_MAX_AGE_SECONDS = SKIPPED_RUN_MAX_AGE_SECONDS
-MAX_REJECTED_POSITIONS = 20
+# Past this many the oldest is forgotten and can be saved again, so the re-reads no longer end by themselves.
+MAX_REJECTED_POSITIONS = 200
 # Field errors logged per skipped run, and the length kept of each.
 MAX_FIELD_ERRORS = 10
 FIELD_ERROR_CHARS = 200
@@ -754,6 +755,13 @@ class _Invocation:
             # From EARLIEST: the events at earlier rejected positions come again with those before them, too.
             ids = {i: {**v, "read_again": False} for i, v in self.rejected_positions.get(topic, {}).items()}
             ids[replay_id] = {"at": _iso(time.time()), "read_again": False}
+            if len(ids) > MAX_REJECTED_POSITIONS:
+                self.counters.inc("replay", "rejected_positions_full")
+                log.warning(
+                    "too many rejected positions to remember; the oldest is forgotten and the channel's "
+                    "history can be read again in every run until a new event arrives",
+                    extra={"topic": topic, "limit": MAX_REJECTED_POSITIONS},
+                )
             self.rejected_positions[topic] = dict(list(ids.items())[-MAX_REJECTED_POSITIONS:])
             return
         rejected = self.rejected_positions.get(topic, {}).get(replay_id)

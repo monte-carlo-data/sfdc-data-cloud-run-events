@@ -2358,13 +2358,45 @@ def test_old_and_malformed_rejected_positions_are_forgotten():
     assert w.invoke()["status"] == "ok"
 
 
-def test_rejected_positions_keep_the_newest_past_the_cap(monkeypatch):
+def test_a_second_rejection_sends_the_end_of_the_run_again_too():
+    """The second re-read shows the run as in progress again, so its end must follow again."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.org.publish("data_stream", ds_event(2, status="IN_PROGRESS"))
+    last = w.org.publish("data_stream", ds_event(2))  # the end of the same run
+    w.invoke()
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert replay_of(w, "data_stream") == last - 1
+    w.org.rejected_replay_ids.add(rid_bytes(last - 1))
+    for _ in range(3):
+        w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["success", "in_progress", "success"] * 3
+
+
+def test_an_event_delivered_again_at_a_rejected_position_proves_the_token():
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    w.org.rejected_replay_ids.add(rid_bytes(w.org.events[DS_TOPIC][-1][0]))
+    for _ in range(6):  # past the silence that leads to a check
+        assert _run(w)["token_check"] == "skipped_events_recent"
+    assert w.sfdc.calls == []
+
+
+def test_rejected_positions_keep_the_newest_past_the_cap(monkeypatch, caplog):
     monkeypatch.setattr(handler_module, "MAX_REJECTED_POSITIONS", 2)
     w = World(jobs=JOBS)
     last = _quiet_channel_with_retained_history(w, n=5)
     w.org.rejected_replay_ids |= {rid_bytes(last - i) for i in range(3)}
-    for _ in range(3):
+    for _ in range(2):
         w.invoke()
+    assert "too many rejected positions" not in caplog.text  # full, but none forgotten yet
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert "too many rejected positions" in caplog.text
+    assert _summary_counters(caplog)["replay"]["rejected_positions_full"] == 1
     assert set(w.checkpoint()["rejected_positions"][DS_TOPIC]) == {
         base64.b64encode(rid_bytes(last - i)).decode() for i in (1, 2)
     }
