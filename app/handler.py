@@ -40,7 +40,7 @@ from .counters import Counters
 from .jobs import SKIP, fetch_jobs, resolve
 from .logs import configure as configure_logging
 from .pusher import BATCH_LIMIT, Pusher, PushError
-from .runs import RunBuilder, is_known_status, raw_status, to_ms
+from .runs import OPENING_EVENT_TYPES, RunBuilder, is_known_status, raw_status, to_ms
 from .secrets_source import load_secret
 from .sfdc import BudgetExceeded, SalesforceAuthError, SalesforceClient, SalesforceLimitError
 from .state import CHECKPOINT, JOB_INDEX, StateStore
@@ -336,8 +336,8 @@ class _Invocation:
         self.unsaved_events: dict[str, str] = {}
         # Runs Monte Carlo named as invalid and that were skipped: run_key -> when.
         self.skipped_runs: dict[str, str] = self._load_skipped(checkpoint.get("skipped_runs"))
-        # Per channel read from EARLIEST: epoch ms before which events are history, not new runs (0 =
-        # none: after a rejected replay id every retained event is newer than the lost position).
+        # Per channel read from EARLIEST: epoch ms before which events are history, not new runs. After a
+        # rejected replay id: see ``_read_before``, or 0 (none is history) when it does not apply.
         enabled = set(self.cfg.topics.values())
         self.anchors: dict[str, int] = {
             t: int(a) for t, a in (checkpoint.get("anchors") or {}).items() if t in enabled and a is not None
@@ -349,6 +349,14 @@ class _Invocation:
             t: ts
             for t, v in (saved_read_at if isinstance(saved_read_at, dict) else {}).items()
             if t in enabled and (ts := _ts(v)) is not None
+        }
+        # Per channel: the newest creation time (epoch ms) of the events read, as of the committed position
+        # (absent in checkpoints saved by earlier versions).
+        saved_last_event = checkpoint.get("last_event_ms")
+        self.last_event_ms: dict[str, int] = {
+            t: v
+            for t, v in (saved_last_event if isinstance(saved_last_event, dict) else {}).items()
+            if t in enabled and type(v) is int
         }
         self.committed = _copy(self._state())  # the state the saved checkpoint stands for
         self.last_saved = _copy(self.committed) if checkpoint else None
@@ -451,6 +459,7 @@ class _Invocation:
             "stalled_topics": dict(self.stalled_topics),
             "anchors": dict(self.anchors),
             "read_at": {t: _iso(ts) for t, ts in self.read_at.items()},
+            "last_event_ms": dict(self.last_event_ms),
             "skipped_runs": dict(self.skipped_runs),
         }
 
@@ -720,9 +729,32 @@ class _Invocation:
                 extra={"job_type": job_type, "key": key},
             )
 
+    def _read_before(self, channel_type: str) -> int | None:
+        """Epoch ms before which every event of the channel was read, or None if it must not be used.
+
+        Used after a rejected replay id, when EARLIEST can deliver events again. Only for the job types
+        whose run id needs the opening event: without it (no longer kept by Salesforce) a finished run
+        would be sent under another id, a second run in Monte Carlo. Other runs keep their id and are
+        sent again, which changes nothing.
+
+        Events arrive in publish order, so all those created up to the newest one read were read. The
+        saved read time (``read_at``) is no such limit: a read that receives nothing refreshes it, and
+        can miss events waiting on the channel (see ``QUIET_EXPIRY_MAX_SECONDS``).
+        """
+        last = self.last_event_ms.get(self.cfg.topics[channel_type])
+        return last + 1 if channel_type in OPENING_EVENT_TYPES and last is not None else None
+
     def _consume(self, item: tuple) -> None:
+        from .pubsub import POSITION_REJECTED
+
         channel_type, event, replay_id = item
         topic = self.cfg.topics[channel_type]
+        if event is POSITION_REJECTED:
+            read_before = self._read_before(channel_type)
+            if read_before is not None:
+                # Saved as the anchor, so it still applies when the re-read takes several invocations.
+                self.anchors[topic] = max(self.anchors.get(topic, 0), read_before)
+            return
         # Position first: a batch pushed while handling this event covers it.
         self.replay_ids[topic] = replay_id
         if replay_id in (self.stalled_topics.get(topic) or ()):
@@ -738,6 +770,8 @@ class _Invocation:
             return
         self.counters.inc("events", channel_type)
         self._count_reread(topic, created)
+        if created is not None:
+            self.last_event_ms[topic] = max(self.last_event_ms.get(topic, created), created)
         # Pub/Sub delivers nothing with a token Salesforce no longer honours: an event proves it.
         self.sfdc.mark_alive()
         anchor = self.anchors.get(topic)
@@ -852,13 +886,13 @@ class _Invocation:
         self.reread: dict[str, int] = {}
         self.reread_done: set[str] = set()
         # Channels read from EARLIEST again because the last pass ended at a rejected replay id (no saved
-        # position, anchor 0), with a read time recent enough to tell old events from new ones.
+        # position, the anchor set below), with a read time recent enough to tell old events from new ones.
         now_s = time.time()
         self.reread_follow_up: set[str] = {
             t
-            for t in self.cfg.topics.values()
+            for ct, t in self.cfg.topics.items()
             if t not in self.replay_ids
-            and self.anchors.get(t) == 0
+            and self.anchors.get(t) == (self._read_before(ct) or 0)
             and (at := self.read_at.get(t)) is not None
             and 0 <= now_s - at < QUIET_EXPIRY_MAX_SECONDS
         }
@@ -883,8 +917,10 @@ class _Invocation:
                 r.join(timeout=max(join_until - time.monotonic(), 0))
         for r in self.readers:
             if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
-                # Rejected and nothing read since: read everything retained next time, skipping none.
-                self.anchors[r.topic] = 0
+                # Rejected and nothing read since: read everything retained next time, skipping none
+                # (or only the events known to be read: then ``_consume`` has set the anchor).
+                if self._read_before(r.channel_type) is None:
+                    self.anchors[r.topic] = 0
         self._log_rereads()
         if reason != "hard_deadline":  # once stopped, only the committed state is written again
             self._record_read_at()

@@ -2263,6 +2263,159 @@ def test_a_re_read_stopped_by_the_read_budget_says_it_continues(caplog):
     assert not _reread_lines(caplog) and not _summary_counters(caplog)["replay"]
 
 
+# --- run ids of Data Graphs and Search Indexes after a rejected position ------------------------------
+
+STATE_CHANGE_CHANNELS = pytest.mark.parametrize("channel", ["data_graph", "search_index"])
+
+
+def _state_change(channel: str, status: str, at_ms: int) -> dict:
+    """An event of a Data Graph or Search Index; its time field is the time of this status change."""
+    if channel == "data_graph":
+        tags = json.dumps({"cdp.owner": "DATA_GRAPH", "cdp.dg.name": DG_NAME})
+        return {"Tags": tags, "LastRunStatus": status, "LastRunTime": at_ms, "EventCreationDate": at_ms + 500}
+    return {"ApiName": SI_NAME, "RuntimeStatus": status, "IndexRefreshedOn": at_ms, "EventCreationDate": at_ms + 500}
+
+
+def _publish_state(w: World, channel: str, seconds_ago: float, done: bool = False) -> int:
+    status = {"data_graph": "SUCCESS", "search_index": "READY"}[channel] if done else "PENDING"
+    at_ms = int((time.time() - seconds_ago) * 1000)
+    return w.org.publish(channel, _state_change(channel, status, at_ms), created_ms=at_ms + 500)
+
+
+def _finished_run(w: World, channel: str) -> tuple[int, str]:
+    """Collect one run that opened and closed; return its last replay id and its run id."""
+    _publish_state(w, channel, 900)
+    last = _publish_state(w, channel, 600, done=True)
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success"]
+    (run_id,) = {r["run_source_id"] for r in w.pusher.runs}
+    return last, run_id
+
+
+def _reject_and_expire_oldest(w: World, channel: str, position: int) -> None:
+    """Salesforce rejects the saved position and no longer keeps the channel's oldest event."""
+    w.org.rejected_replay_ids.add(rid_bytes(position))
+    w.org.events[TOPICS[channel]].pop(0)
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_re_read_without_the_opening_event_does_not_send_a_finished_run_under_another_id(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    last, run_id = _finished_run(w, channel)
+    _reject_and_expire_oldest(w, channel, last)  # only the closing event is still kept
+    for _ in range(3):
+        w.invoke()
+    assert {r["run_source_id"] for r in w.pusher.runs} == {run_id}
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_re_read_still_collects_the_run_published_after_the_rejected_position(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    last, run_id = _finished_run(w, channel)
+    _reject_and_expire_oldest(w, channel, last)
+    _publish_state(w, channel, 300)
+    new = _publish_state(w, channel, 200, done=True)
+    w.invoke()
+    later = w.pusher.runs[2:]
+    assert [r["status"] for r in later] == ["in_progress", "success"]
+    assert len({r["run_source_id"] for r in later}) == 1 and later[0]["run_source_id"] != run_id
+    assert replay_of(w, channel) == new and TOPICS[channel] not in w.checkpoint()["anchors"]
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_run_open_at_the_rejection_is_closed_under_its_own_id(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    opened = _publish_state(w, channel, 900)
+    w.invoke()
+    _reject_and_expire_oldest(w, channel, opened)
+    _publish_state(w, channel, 600, done=True)
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success"]
+    assert len({r["run_source_id"] for r in w.pusher.runs}) == 1
+
+
+@STATE_CHANGE_CHANNELS
+def test_an_unread_event_older_than_the_last_read_time_is_still_collected(channel):
+    """A read that receives nothing can miss an event (a token Salesforce stopped honouring), so what
+    was read is told by the last event read, not by the time of the last read."""
+    w = World(jobs=JOBS)
+    seed(w)
+    last, _ = _finished_run(w, channel)
+    cp = w.checkpoint()
+    cp["read_at"][TOPICS[channel]] = _iso(time.time() - 60)
+    w.s3.put_json("checkpoint.json", cp)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    _publish_state(w, channel, 120)  # before that read, never delivered
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success", "in_progress"]
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_re_read_that_takes_several_invocations_leaves_out_every_event_already_read(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    for i in range(75):  # 150 events: two batches
+        _publish_state(w, channel, 2000 - 10 * i)
+        last = _publish_state(w, channel, 1995 - 10 * i, done=True)
+    w.invoke()
+    sent = len(w.pusher.runs)
+    assert sent == 150 and len({r["run_source_id"] for r in w.pusher.runs}) == 75
+    _reject_and_expire_oldest(w, channel, last)
+    w.cfg.read_budget_seconds, w.cfg.quiet_seconds = 1.0, 30.0
+    w.org.batch_gap[TOPICS[channel]] = 60.0  # the second batch comes only in the next invocation
+    assert w.invoke()["read"] == "budget"
+    assert 0 < replay_of(w, channel) < last
+    w.cfg.quiet_seconds = 0.2
+    w.invoke()  # goes on from inside the history, with no rejection
+    assert replay_of(w, channel) == last
+    assert len(w.pusher.runs) == sent
+
+
+def test_data_stream_runs_already_read_are_sent_again_with_the_same_id():
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=2)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    ids = [r["run_source_id"] for r in w.pusher.runs]
+    assert ids[2:] == ids[:2]
+
+
+def test_without_a_last_event_time_everything_kept_is_sent_again():
+    """A checkpoint of an earlier version: nothing tells which events were read, so none is left out."""
+    w = World(jobs=JOBS)
+    seed(w)
+    last, _ = _finished_run(w, "data_graph")
+    cp = w.checkpoint()
+    cp.pop("last_event_ms", None)
+    w.s3.put_json("checkpoint.json", cp)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert len(w.pusher.runs) == 4
+
+
+def test_a_malformed_last_event_time_map_is_ignored():
+    w = World(jobs=JOBS)
+    for bad in (["fake"], {TOPICS["data_graph"]: "fake", TOPICS["search_index"]: None, "/event/Fake__e": 5}):
+        seed(w, last_event_ms=bad)
+        w.org.publish("data_stream", ds_event(1))
+        assert w.invoke()["status"] == "ok"
+        assert set(w.checkpoint()["last_event_ms"]) == {DS_TOPIC}
+
+
+def test_a_failed_push_keeps_the_committed_last_event_time():
+    w = World(jobs=JOBS)
+    seed(w)
+    _finished_run(w, "data_graph")
+    before = w.checkpoint()["last_event_ms"]
+    _publish_state(w, "data_graph", 60)
+    w.pusher.fail_on = {w.pusher.calls + 1}
+    assert w.invoke()["status"] == "push_failed"
+    assert w.checkpoint()["last_event_ms"] == before
+
+
 def _read_at(world: World, channel: str) -> float | None:
     value = (world.checkpoint().get("read_at") or {}).get(TOPICS[channel])
     return handler_module._ts(value)

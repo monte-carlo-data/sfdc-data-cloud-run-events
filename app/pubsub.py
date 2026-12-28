@@ -2,8 +2,9 @@
 
 Each ``ChannelReader`` runs on its own thread for the length of one invocation and puts
 ``(channel_type, event | None, replay_id_b64)`` on a shared queue (``event`` is ``None`` for a
-keep-alive, which still advances the position). The handler decides when a channel is drained and
-calls ``cancel()``; the reader never runs past the invocation.
+keep-alive, which still advances the position). When the saved replay id is rejected it puts
+``(channel_type, POSITION_REJECTED, "")`` before anything read from EARLIEST. The handler decides when a
+channel is drained and calls ``cancel()``; the reader never runs past the invocation.
 
 A channel with no saved replay id (first run, or after its replay id was rejected) subscribes from
 EARLIEST: Pub/Sub only reveals a position with an event or a keep-alive (sent within 270 s), so a
@@ -74,6 +75,8 @@ MAX_BUFFERED_EVENTS = 2000
 # available:
 #   https://developer.salesforce.com/docs/platform/pub-sub-api/references/methods/subscribe-rpc.html
 QUIET_EXPIRY_MAX_SECONDS = 48 * 3600
+# Queue item in the place of an event: the position was rejected and what follows is read from EARLIEST.
+POSITION_REJECTED = object()
 log = logging.getLogger(__name__)
 
 _SCHEMAS: dict[str, avro.schema.Schema] = {}  # schema id -> parsed schema, kept across warm invocations
@@ -209,6 +212,7 @@ class ChannelReader(threading.Thread):
                     self._log_rejected_replay_id(details)
                     self.replay_id = None
                     self.replay_reset = True
+                    self.out.put((self.channel_type, POSITION_REJECTED, ""))
                     continue
                 if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
                     self.resource_exhausted = True

@@ -6,7 +6,11 @@ first non-terminal event opens it (pushed as ``in_progress``), the next terminal
 Open runs are saved in the checkpoint.
 
 The run id is ``<job_source_id>:<start ms>`` and depends only on the events and the saved open
-runs, so re-sending the same run is an idempotent upsert on the Monte Carlo side.
+runs, so re-sending the same run is an idempotent upsert on the Monte Carlo side. For Data Graphs and
+Search Indexes that holds only while the opening event is among the events: each event carries the time
+of its own status change, not the run's start, so a finished run built again without its opening event
+gets another id. After a rejected replay id the handler therefore leaves out the events of these types
+it has already read (``OPENING_EVENT_TYPES``).
 """
 
 import datetime as dt
@@ -14,6 +18,9 @@ import logging
 
 log = logging.getLogger(__name__)
 
+# Job types whose run id comes from the event that opened the run (a data stream event carries the start
+# time of its own run).
+OPENING_EVENT_TYPES = frozenset({"data_graph", "search_index"})
 # Open runs whose terminal event never arrived (job deleted, event lost) are dropped after this.
 OPEN_RUN_MAX_AGE_MS = 7 * 24 * 3600 * 1000
 # Event times can be slightly out of publish order; only events older than an open run's opening
