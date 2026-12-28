@@ -234,7 +234,7 @@ configured container get runs and run-failure alerts.
   | CloudFormation | Create and update the stack through change sets (`aws cloudformation deploy`), with `CAPABILITY_IAM`. Not needed for Terraform |
   | IAM | Create, tag and delete the two roles and their inline policies; `iam:PassRole` on both roles (to Lambda and to EventBridge Scheduler). With `MonteCarloAgentRoleName`, also `iam:PutRolePolicy`, `iam:GetRolePolicy` and `iam:DeleteRolePolicy` on the agent's role |
   | Lambda | Create, update, tag and delete the function, including `lambda:PutFunctionConcurrency` / `lambda:DeleteFunctionConcurrency` and `lambda:PutFunctionEventInvokeConfig` / `lambda:DeleteFunctionEventInvokeConfig` |
-  | EC2 | Only to [run it in a VPC](#run-it-in-a-vpc): `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVpcs` and `ec2:GetSecurityGroupsForVpc`, which Lambda checks when the function is given subnets, and `ec2:DescribeNetworkInterfaces`, which lets CloudFormation wait for the function's network interfaces to be deleted when you delete the stack |
+  | EC2 | Only to [run it in a VPC](#run-it-in-a-vpc): `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups`, `ec2:DescribeVpcs` and `ec2:GetSecurityGroupsForVpc`, which Lambda checks when the function is given subnets, and `ec2:DescribeNetworkInterfaces`, which lets CloudFormation wait for the function's network interfaces to be deleted when you delete the stack, and lets you list them when you [leave the VPC](#leave-the-vpc). To [delete interfaces left behind](#delete-interfaces-left-behind), also `ec2:DeleteNetworkInterface` |
   | EventBridge Scheduler | Create, update, tag and delete the schedule |
   | S3 | Create the state bucket and set its encryption, versioning, lifecycle, ownership controls, public access block and bucket policy (not needed with an existing bucket). For CloudFormation, also `s3:GetObject` on the uploaded zip |
   | CloudWatch Logs | Create the log group, set its retention, create the metric filter |
@@ -536,9 +536,13 @@ leave in two deployments and keep the permissions in the first one:
    ```
 
    Run it again after a few minutes until it returns nothing, or only interfaces of other Lambda
-   functions in these subnets. One that another function with the same subnets and security groups
-   still uses is kept. Until then, don't delete the stack, run `terraform destroy` or roll back to
-   0.4.1 or earlier: each removes the permissions too early.
+   functions in these subnets. Until then, don't delete the stack, run `terraform destroy` or roll
+   back to 0.4.1 or earlier: each removes the permissions too early.
+
+   If an interface is still there after 30 minutes, look at its type, the second column. With
+   `lambda`, another function with the same subnets and security groups still uses it, even if the
+   description names this function: leave it. With `interface`,
+   [delete it by hand](#delete-interfaces-left-behind).
 3. Deploy again with `KeepVpcPermissions=false`, or without `keep_vpc_permissions`, to remove the
    EC2 permissions from the role. `aws cloudformation deploy` keeps the value `true` until you change
    it.
