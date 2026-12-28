@@ -775,13 +775,18 @@ Then [check the version](#check-an-upgrade-or-a-rollback).
 ### What a rollback changes
 
 Every release so far saves `"version": 1` in `checkpoint.json` and can continue from the state
-another saved, with two differences from 0.3.1 on, the first release that skips invalid runs. Rolled
+another saved, with the differences below. Two date from 0.3.1, the first release that skips invalid runs. Rolled
 back from 0.3.1 to 0.3.0 or earlier, the collector drops the list of skipped runs, so a skipped run
 that is read again is pushed again, rejected again, and holds pushing back as before; and a push
 stall recorded by 0.3.1 or later can clear at the next run that reads, so the push-stalled alarm can
 clear before the stalled runs are pushed (they are still retried). The other way, a stall recorded
 by an earlier version clears only when a push is accepted, Salesforce no longer keeps the saved
 position, or that event type is no longer collected.
+
+Releases up to 0.4.1 can also read a `checkpoint.json` saved by a later one: they ignore, and drop, what it
+holds to recognize Data Graph and Search Index events already read (`last_event_ms`, `recent_events`).
+Those runs can then appear twice again after a rejected position, and a later upgrade starts without
+that information (see [Expired positions](#expired-positions)).
 
 The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
 rolling back to them takes it out of the VPC, and its network interfaces can be left behind: see
@@ -1382,15 +1387,28 @@ depends on the job type:
 
 - **Data Streams:** every run in those events. A run always has the same id, so Monte Carlo updates
   it and doesn't duplicate it.
-- **Data Graphs and Search Indexes:** nothing that was already read. The id of these runs comes from
-  the event that opened them, which Salesforce may no longer keep, so a finished run sent again could
-  appear as a second run. The collector leaves out the events created up to the newest one it had
-  read on the channel (`last_event_ms` in `checkpoint.json`) and counts them in
-  `events.before_anchor`. A run that was still open keeps its id: open runs are saved.
+- **Data Graphs and Search Indexes:** no event the collector knows it has read. The id of these runs
+  comes from the event that opened them, which Salesforce may no longer keep, so a finished run sent
+  again could appear as a second run. The collector leaves out the events created more than a minute
+  before the newest one it had read on the channel (`last_event_ms` in `checkpoint.json`), and those
+  within that minute that it remembers reading. It counts them in `events.before_anchor`. It remembers
+  them in `recent_events`: per channel, at most 200 events, and only those created up to one minute
+  before the newest one. A new event removes the ones that are now older than that.
 
-Releases up to 0.4.1 also send Data Graph and Search Index runs again, so a finished run whose opening
-event Salesforce no longer keeps can appear as a second run. The same can happen once after an upgrade
-from them, if the position is rejected before the collector has read a new event on that channel.
+  When in doubt the collector sends the event, because a repeated run is better than a missing one. A
+  finished Data Graph or Search Index run can still appear twice when:
+  - more than 200 events of the channel were created within that minute, so the oldest were forgotten;
+  - Salesforce delivers a kept event with a new replay id;
+  - Salesforce rejects a position for the first time after an upgrade from 0.4.1 or earlier, before the
+    collector has read a new event on that channel.
+
+  No run whose events were not read is left out, as long as creation times are at most a minute out of
+  the order in which Salesforce published the events. An event that was read but built no run (it
+  couldn't be decoded or processed) gets no second chance. A run that was still open keeps its id,
+  because open runs are saved in `checkpoint.json`; if that file is lost, so is the id.
+
+Releases up to 0.4.1 also send Data Graph and Search Index runs again after every such rejection, so a
+finished run whose opening event Salesforce no longer keeps can appear as a second run.
 After a pause longer than about 72 hours, a Data Graph or Search Index run whose opening event was
 never read appears once, with a start time that is too late.
 

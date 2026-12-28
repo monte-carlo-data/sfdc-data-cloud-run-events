@@ -2389,11 +2389,153 @@ def test_without_a_last_event_time_everything_kept_is_sent_again():
     seed(w)
     last, _ = _finished_run(w, "data_graph")
     cp = w.checkpoint()
+    cp.pop("recent_events", None)
     cp.pop("last_event_ms", None)
     w.s3.put_json("checkpoint.json", cp)
     w.org.rejected_replay_ids.add(rid_bytes(last))
     w.invoke()
     assert len(w.pusher.runs) == 4
+
+
+@STATE_CHANGE_CHANNELS
+def test_after_an_upgrade_a_re_read_that_ends_at_the_rejected_position_loses_no_later_event(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    last, _ = _finished_run(w, channel)
+    cp = w.checkpoint()
+    cp.pop("recent_events", None)
+    cp.pop("last_event_ms", None)  # written by an earlier version
+    w.s3.put_json("checkpoint.json", cp)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()  # ends at the rejected position, which is not saved again
+    assert TOPICS[channel] in w.checkpoint()["anchors"]
+    sent = len(w.pusher.runs)
+    _publish_state(w, channel, 120)  # before the start of the next invocation, by more than a first run allows
+    w.invoke()
+    assert "in_progress" in [r["status"] for r in w.pusher.runs[sent:]]
+
+
+@STATE_CHANGE_CHANNELS
+def test_an_unread_event_created_just_before_the_newest_one_read_is_still_collected(channel):
+    """Creation times can be slightly out of publish order."""
+    w = World(jobs=JOBS)
+    seed(w)
+    last, _ = _finished_run(w, channel)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    sent = len(w.pusher.runs)
+    _publish_state(w, channel, 601)  # published after the rejected position, created 1 s before it
+    w.invoke()
+    assert "in_progress" in [r["status"] for r in w.pusher.runs[sent:]]
+
+
+@STATE_CHANGE_CHANNELS
+def test_an_event_created_in_the_future_does_not_leave_out_later_ones(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_state(w, channel, -30 * 24 * 3600, done=True)
+    w.invoke()
+    assert w.checkpoint()["last_event_ms"][TOPICS[channel]] <= time.time() * 1000
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_finished_run_whose_opening_event_is_still_kept_is_not_sent_under_another_id(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    last, run_id = _finished_run(w, channel)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    for _ in range(3):
+        w.invoke()
+    assert {r["run_source_id"] for r in w.pusher.runs} == {run_id}
+
+
+@STATE_CHANGE_CHANNELS
+def test_events_read_just_before_an_unread_one_are_not_sent_again(channel):
+    """The unread event ends the limit; the ones read around it are still known by replay id."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_state(w, channel, 620)
+    _publish_state(w, channel, 610, done=True)
+    last = _publish_state(w, channel, 600)
+    w.invoke()
+    sent = len(w.pusher.runs)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    _publish_state(w, channel, 601, done=True)
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs[sent:]] == ["success"]
+    assert w.pusher.runs[-1]["run_source_id"] == w.pusher.runs[sent - 1]["run_source_id"]
+
+
+def test_the_recent_events_are_bounded_and_kept_only_near_the_newest_one(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_RECENT_EVENTS", 3)
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_state(w, "data_graph", 900)
+    w.org.publish("data_stream", ds_event(1))
+    w.invoke()
+    assert {t: len(v) for t, v in w.checkpoint()["recent_events"].items()} == {TOPICS["data_graph"]: 1}
+    for i in range(5):
+        _publish_state(w, "data_graph", 600 - i)
+    w.invoke()
+    assert len(w.checkpoint()["recent_events"][TOPICS["data_graph"]]) == 3
+
+
+@STATE_CHANGE_CHANNELS
+def test_an_event_dropped_from_a_full_recent_list_is_sent_again(channel, monkeypatch):
+    """Past the cap the collector no longer knows it read the event: a repeated run, never a missing one."""
+    monkeypatch.setattr(handler_module, "MAX_RECENT_EVENTS", 1)
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_state(w, channel, 620, done=True)
+    last = _publish_state(w, channel, 600, done=True)
+    w.invoke()
+    first, second = [r["run_source_id"] for r in w.pusher.runs]
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert [r["run_source_id"] for r in w.pusher.runs] == [first, second, first]
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_kept_event_with_a_new_replay_id_near_the_newest_one_is_sent_again(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    last, _ = _finished_run(w, channel)
+    cp = w.checkpoint()
+    cp["recent_events"][TOPICS[channel]] = {
+        base64.b64encode(rid_bytes(last + 1000)).decode(): ms for ms in cp["recent_events"][TOPICS[channel]].values()
+    }
+    w.s3.put_json("checkpoint.json", cp)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success", "success"]
+
+
+def test_the_recent_events_add_no_checkpoint_write():
+    """One write for a run that reads events, none for a quiet one."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.invoke()
+    for i in range(3):
+        puts = len(w.s3.puts)
+        _publish_state(w, "data_graph", 60 - i)
+        w.invoke()
+        assert len(w.s3.puts) == puts + 1
+        for _ in range(2):
+            w.invoke()
+        assert len(w.s3.puts) == puts + 1
+
+
+def test_a_malformed_recent_events_map_is_ignored():
+    w = World(jobs=JOBS)
+    for bad in (
+        ["fake"],
+        {TOPICS["data_graph"]: ["fake"]},
+        {TOPICS["data_graph"]: {"fake": "fake"}},
+        {"/event/Fake__e": {}},
+    ):
+        seed(w, recent_events=bad)
+        w.org.publish("data_stream", ds_event(1))
+        assert w.invoke()["status"] == "ok"
+        assert not any(w.checkpoint()["recent_events"].values())
 
 
 def test_a_malformed_last_event_time_map_is_ignored():

@@ -54,6 +54,10 @@ HELD_MAX_AGE_MS = 24 * 3600 * 1000
 # A channel with no saved position is read from EARLIEST; events created before its anchor (the first
 # invocation that read it, minus this margin for clock skew) only move the position and build no runs.
 ANCHOR_MARGIN_MS = 60 * 1000
+# Events read are remembered by replay id (``recent_events``) while they are within that margin of the
+# newest one read on the channel, and at most this many per channel (about 12 KB); the oldest are forgotten
+# first. A forgotten event read again after a rejected replay id is sent again.
+MAX_RECENT_EVENTS = 200
 # The time a channel was last read to its end (``read_at`` in the checkpoint) is saved again only once
 # it is this much older: otherwise every quiet invocation would write the checkpoint. A saved time that
 # is too old only makes an expired replay id look like a possible gap (see pubsub.QUIET_EXPIRY_MAX_SECONDS).
@@ -358,6 +362,14 @@ class _Invocation:
             for t, v in (saved_last_event if isinstance(saved_last_event, dict) else {}).items()
             if t in enabled and type(v) is int
         }
+        # Per channel of a job type that needs it: replay id -> creation time of the events read that are
+        # within the margin of the newest one (see ``_read_before``).
+        saved_recent = checkpoint.get("recent_events")
+        self.recent_events: dict[str, dict[str, int]] = {
+            t: {k: ms for k, ms in v.items() if type(ms) is int}
+            for t, v in (saved_recent if isinstance(saved_recent, dict) else {}).items()
+            if t in enabled and isinstance(v, dict)
+        }
         self.committed = _copy(self._state())  # the state the saved checkpoint stands for
         self.last_saved = _copy(self.committed) if checkpoint else None
         start_ms = int(time.time() * 1000)
@@ -460,6 +472,7 @@ class _Invocation:
             "anchors": dict(self.anchors),
             "read_at": {t: _iso(ts) for t, ts in self.read_at.items()},
             "last_event_ms": dict(self.last_event_ms),
+            "recent_events": {t: dict(v) for t, v in self.recent_events.items()},
             "skipped_runs": dict(self.skipped_runs),
         }
 
@@ -737,12 +750,24 @@ class _Invocation:
         would be sent under another id, a second run in Monte Carlo. Other runs keep their id and are
         sent again, which changes nothing.
 
-        Events arrive in publish order, so all those created up to the newest one read were read. The
-        saved read time (``read_at``) is no such limit: a read that receives nothing refreshes it, and
-        can miss events waiting on the channel (see ``QUIET_EXPIRY_MAX_SECONDS``).
+        Events arrive in publish order, and creation times can be slightly out of it: an event created
+        well before the newest one read was read, one created within ``ANCHOR_MARGIN_MS`` of it may not
+        have been. Those are told apart by replay id (``recent_events``); one that is not known to be
+        read is sent, since a repeated run is better than a missing one. The saved read time (``read_at``)
+        is no such limit: a read that receives nothing refreshes it, and can miss events waiting on the
+        channel (see ``QUIET_EXPIRY_MAX_SECONDS``).
         """
         last = self.last_event_ms.get(self.cfg.topics[channel_type])
-        return last + 1 if channel_type in OPENING_EVENT_TYPES and last is not None else None
+        return last - ANCHOR_MARGIN_MS if channel_type in OPENING_EVENT_TYPES and last is not None else None
+
+    def _read_already(self, topic: str, replay_id: str, created_ms: int) -> bool:
+        """Remember an event read near the newest one of its channel; whether it was read before."""
+        recent = self.recent_events.get(topic) or {}
+        known = recent.get(replay_id) == created_ms
+        limit = self.last_event_ms[topic] - ANCHOR_MARGIN_MS
+        kept = [(k, ms) for k, ms in {**recent, replay_id: created_ms}.items() if ms >= limit]
+        self.recent_events[topic] = dict(sorted(kept, key=lambda e: e[1])[-MAX_RECENT_EVENTS:])
+        return known
 
     def _consume(self, item: tuple) -> None:
         from .pubsub import POSITION_REJECTED
@@ -770,10 +795,18 @@ class _Invocation:
             return
         self.counters.inc("events", channel_type)
         self._count_reread(topic, created)
+        already_read = False
         if created is not None:
-            self.last_event_ms[topic] = max(self.last_event_ms.get(topic, created), created)
+            # Never in the future: one wrong creation time would leave out every later event.
+            seen = min(created, int(time.time() * 1000))
+            self.last_event_ms[topic] = max(self.last_event_ms.get(topic, seen), seen)
+            if channel_type in OPENING_EVENT_TYPES:
+                already_read = self._read_already(topic, replay_id, seen)
         # Pub/Sub delivers nothing with a token Salesforce no longer honours: an event proves it.
         self.sfdc.mark_alive()
+        if already_read:
+            self.counters.inc("events", "before_anchor")
+            return
         anchor = self.anchors.get(topic)
         if anchor is not None:
             if created is not None and created < anchor:
@@ -917,10 +950,10 @@ class _Invocation:
                 r.join(timeout=max(join_until - time.monotonic(), 0))
         for r in self.readers:
             if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
-                # Rejected and nothing read since: read everything retained next time, skipping none
-                # (or only the events known to be read: then ``_consume`` has set the anchor).
-                if self._read_before(r.channel_type) is None:
-                    self.anchors[r.topic] = 0
+                # Rejected and nothing new read since: no position is saved, so the next invocation reads
+                # everything retained again. Always leave an anchor, or it would take the channel for a
+                # first run and skip events. With no last event time (or a job type that needs none), 0.
+                self.anchors[r.topic] = self._read_before(r.channel_type) or 0
         self._log_rereads()
         if reason != "hard_deadline":  # once stopped, only the committed state is written again
             self._record_read_at()
