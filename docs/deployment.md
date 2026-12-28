@@ -1324,7 +1324,7 @@ new event once, plus the events it reads again: the retained history each channe
 first run, the events after the saved position when a run fails, times out or can't push to
 Monte Carlo, and, when Salesforce rejects a saved position, the retained events of that channel. After
 a rejection, the event at that position is also delivered again in every run until a new event arrives
-on the channel: up to about 1,440 a day for each rejected position in a row (see
+on the channel: up to about 1,440 a day for each rejected position whose event is delivered again (see
 [Expired positions](#expired-positions)).
 Salesforce reports
 its own count in `GET /services/data/v62.0/limits` (`DailyDeliveredPlatformEvents`) and in the
@@ -1381,7 +1381,7 @@ keeps the events around it. The `invocation summary` line counts each one:
 |---|---|
 | `replay.expired_after_quiet` | Salesforce rejected the channel's saved position, and the collector had read the channel to its end within the last 48 hours: no event was missed (logged as a warning). Usually the channel had no event for longer than Salesforce keeps events |
 | `errors.replay_id_invalid` | The collector had not read the channel to its end within the last 48 hours (or doesn't know when it last did): events from before the oldest one Salesforce keeps may be missing (logged as an error) |
-| `replay.rejected_positions_full` | Releases after 0.4.1. Salesforce rejected more positions of a channel in a row than the collector remembers (logged as a warning, see below) |
+| `replay.rejected_positions_full` | Releases after 0.4.1. Salesforce rejected more than 200 positions of one channel within four days, more than the collector remembers (logged as a warning, see below) |
 | `replay.reread_events` | Releases after 0.4.0. At least this many events Salesforce delivered again after a rejected position that the collector had already read (logged as a warning, see below) |
 
 In both cases the collector reads the channel again from the oldest event Salesforce keeps.
@@ -1413,13 +1413,14 @@ before it, so the history is read again only once for each rejection. Until a ne
 channel, each run then receives the event at the rejected position again. It is counted in `events` but
 not in `replay.reread_events`, and is sent to Monte Carlo once for each re-read. If Salesforce also
 rejects the earlier position, the channel is read again once more and the collector goes back one more
-event. Each run then receives the events at all the positions rejected in a row: one event a minute for
-each of them.
+event. Each run then receives the events at all the rejected positions after the saved one: one event a
+minute for each of them.
 
-It remembers at most 200 rejected positions per channel. If Salesforce rejects more than that in a row
-with no new event in between, the collector goes back to ones it had forgotten and reads the history
-again in every run, until a new event arrives or the events expire. It then logs `too many rejected
-positions to remember` and counts `replay.rejected_positions_full`. It doesn't stop reading, because it
+It remembers at most 200 rejected positions per channel. If Salesforce rejects more than 200 positions of
+one channel within four days, whether or not new events arrive in between, the collector forgets the
+oldest ones. It can then save one of those again and read the history again in every run, until
+Salesforce accepts a position or the events expire. It logs `too many rejected positions to remember`
+and counts `replay.rejected_positions_full`. It doesn't stop reading, because it
 could then miss new events. If you see that warning, [pause the collector](#pause-and-resume) for less than 72
 hours and contact Monte Carlo support.
 
@@ -1432,8 +1433,10 @@ tell old events from new ones, so it doesn't count them.
 `checkpoint.json` records, under `read_at`, when each channel was last read to its end. The time is
 updated at most once an hour and is never newer than the last event read on the channel. It is
 dropped when a read receives events but stops before reaching the channel's end (for example at the
-end of the read budget while catching up on a backlog). A read that receives nothing, or only the event
-at a rejected position again, just keeps the time fresh while the collector runs.
+end of the read budget while catching up on a backlog). A read that receives nothing only keeps the
+time fresh while the collector runs. A read that receives only events at rejected positions that an
+earlier run already handled counts as reaching the channel's end: it makes the time current, also when
+it was old or missing.
 
 A channel can therefore log `errors.replay_id_invalid` once although nothing was lost, when its saved
 position expires after it stayed quiet and:
@@ -1606,7 +1609,7 @@ with a `level` and a `msg`.
 | `Monte Carlo rejected a run as invalid; skipped it` error; `runs.skipped_invalid` in the invocation summary | Monte Carlo refused that run's values, so the collector skipped it: it never appears in Monte Carlo. `rejected_fields` says which field Monte Carlo refused and why. Send the line to Monte Carlo support; runs after it are not affected |
 | Throttles alarm | Invocations couldn't start because the previous one was still running (each waits up to 60 s, then is dropped), or the emergency stop is on. Occasional throttles are harmless; the next run catches up |
 | `saved replay id expired after a quiet period` warning; `replay.expired_after_quiet` in the invocation summary | Salesforce no longer accepts a channel's saved position, and the collector had read that channel to its end within the last 48 hours, so every event after the position is still kept: no event was missed. The collector reads the channel from the oldest event Salesforce keeps. Usually the channel had no event for longer than Salesforce keeps events (about 72 hours), which is common for Search Indexes and Data Graphs: the oldest kept event is then newer than the expired position, the next event is collected as usual, and there is nothing to do. If Salesforce rejected the position while it still kept older events, the collector also reads events it had already read, and the `re-read events already collected after a rejected saved position` warning below follows (see [Expired positions](#expired-positions)) |
-| `re-read events already collected after a rejected saved position` warning; `replay.reread_events` in the invocation summary | Salesforce rejected a channel's saved position while it still kept older events, so it delivered events the collector had already read again: `reread_events` is at least how many in this run (see [Expired positions](#expired-positions) for what is not counted). They count against the org's event delivery allocation; their runs are sent again. A run sent again with the same id is updated in Monte Carlo, not duplicated; for an exception with Data Graphs and Search Indexes, see [Expired positions](#expired-positions). `complete: false` means the run ended before the re-read did: it continues in the next runs, which don't count it. In releases up to 0.4.1 both warnings can repeat until a new event arrives on the channel; later releases read the history again only once for each rejected position, up to 200 in a row (then `too many rejected positions to remember` is logged). Nothing to do for a single occurrence. If it repeats, check that nothing else writes `checkpoint.json` (see [Expired positions](#expired-positions)) |
+| `re-read events already collected after a rejected saved position` warning; `replay.reread_events` in the invocation summary | Salesforce rejected a channel's saved position while it still kept older events, so it delivered events the collector had already read again: `reread_events` is at least how many in this run (see [Expired positions](#expired-positions) for what is not counted). They count against the org's event delivery allocation; their runs are sent again. A run sent again with the same id is updated in Monte Carlo, not duplicated; for an exception with Data Graphs and Search Indexes, see [Expired positions](#expired-positions). `complete: false` means the run ended before the re-read did: it continues in the next runs, which don't count it. In releases up to 0.4.1 both warnings can repeat until a new event arrives on the channel; later releases read the history again only once for each rejected position, up to 200 positions of one channel within four days (after that, `too many rejected positions to remember` is logged). Nothing to do for a single occurrence. If it repeats, check that nothing else writes `checkpoint.json` (see [Expired positions](#expired-positions)) |
 | `saved replay id rejected (expired or invalid)` error ending in `(gap)`; `errors.replay_id_invalid` in the invocation summary | The saved position of a channel had expired, and the collector had not read that channel to its end in the last 48 hours. The collector re-reads every event Salesforce still keeps. Runs older than that (about 72 hours) are missing in Monte Carlo, and a finished run can show as in progress until its end event is read again. If the last read was less than 72 hours before, nothing may have been lost: the collector reports a possible gap because it cannot tell. Some cases log this once although nothing was lost, for example a quiet channel after a pause of more than about an hour or after an upgrade; see [Expired positions](#expired-positions) |
 | `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. Runs read in the minutes before were delayed by a few minutes (see [The access token check](#the-access-token-check)). A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
 | `auth.token_rejected_pubsub` and `errors.pubsub_internal` in most runs, with `pubsub rejected a new access token` warnings | The Pub/Sub API refuses even a new token. Salesforce documents this error for sessions locked to the IP address they started from (Setup, Session Settings, *Lock sessions to the IP address from which they originated*): the function's outbound IP address can change between calls. Turn that setting off for the integration user's sessions, or ask Salesforce support. The collector keeps its position and logs in at most once every 5 minutes meanwhile |

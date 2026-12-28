@@ -2303,6 +2303,22 @@ def test_a_keep_alive_at_the_rejected_position_does_not_save_it_again():
     assert replay_of(w, "data_stream") == last - 1
 
 
+def test_a_keep_alive_at_the_rejected_position_does_not_count_as_its_event():
+    """The event itself has not come again yet: it is still handled when it does."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=1)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    kept = w.org.events[DS_TOPIC][:]
+    w.org.events[DS_TOPIC].clear()  # not delivered in this run
+    w.org.keepalive.add(DS_TOPIC)
+    w.org.keepalive_id[DS_TOPIC] = last
+    w.invoke()
+    assert [p["read_again"] for p in w.checkpoint()["rejected_positions"][DS_TOPIC].values()] == [False]
+    w.org.events[DS_TOPIC].extend(kept)
+    w.invoke()
+    assert len(w.pusher.runs) == 2
+
+
 def test_a_failed_push_during_the_re_read_does_not_record_the_rejected_position():
     """The events after it are not collected yet: the next invocation starts the re-read again."""
     w = World(jobs=JOBS)
@@ -2330,12 +2346,60 @@ def test_reading_the_rejected_position_again_does_not_age_the_read_time(saved_ag
     w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(saved)}})
     w.org.rejected_replay_ids.add(rid_bytes(last))
     w.invoke()
-    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(saved, abs=0.01)  # neither older nor newer yet
+    w.invoke()  # only the event at the rejected position again
     read_at = _read_at(w, "data_stream")
-    if saved_age_h < 2:
-        assert time.time() - read_at < 60  # the collector kept running
-    else:
-        assert read_at == pytest.approx(saved, abs=0.01)  # after a pause it proves nothing newer
+    assert time.time() - read_at < 60
+
+
+def test_the_read_time_is_refreshed_after_a_re_read_cut_by_the_read_budget(caplog):
+    """The cut read drops the time and the next one gives the old time of the last event: the runs that only
+    receive the event at the rejected position again must make it current, or an expiry looks like a gap."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_backlog(w, 150, hours_ago=3)
+    w.invoke()
+    last = replay_of(w, "data_stream")
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(time.time() - 90)}})
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.cfg.read_budget_seconds, w.cfg.quiet_seconds = 1.0, 30.0
+    w.org.batch_gap[DS_TOPIC] = 60.0
+    assert w.invoke()["read"] == "budget"
+    assert _read_at(w, "data_stream") is None
+    w.cfg.quiet_seconds = 0.2
+    w.invoke()  # reaches the rejected position
+    assert time.time() - _read_at(w, "data_stream") > 2.9 * 3600  # not newer than the last event read
+    w.invoke()  # receives only that event again
+    assert time.time() - _read_at(w, "data_stream") < 60
+    w.org.rejected_replay_ids.add(rid_bytes(last - 1))  # this position expires too
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert _summary_counters(caplog)["replay"]["expired_after_quiet"] == 1
+    assert not _summary_counters(caplog)["errors"]
+
+
+def test_a_re_read_that_pauses_at_an_older_rejected_position_gives_no_newer_read_time():
+    """The history after it is not read again yet, so the time must not pass the last event read."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_backlog(w, 150, hours_ago=3)
+    w.invoke()
+    last = replay_of(w, "data_stream")
+    older = {"at": _iso(time.time() - 3600), "read_again": True}
+    w.s3.put_json(
+        "checkpoint.json",
+        {
+            **w.checkpoint(),
+            "read_at": {DS_TOPIC: _iso(time.time() - 5400)},
+            "rejected_positions": {DS_TOPIC: {base64.b64encode(rid_bytes(100)).decode(): older}},
+        },
+    )
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.batch_gap[DS_TOPIC] = 1.0  # the first batch ends at the older rejected position
+    w.invoke()
+    assert replay_of(w, "data_stream") == 99
+    assert time.time() - _read_at(w, "data_stream") > 2.9 * 3600
 
 
 def test_old_and_malformed_rejected_positions_are_forgotten():
@@ -2382,6 +2446,10 @@ def test_an_event_delivered_again_at_a_rejected_position_proves_the_token():
     for _ in range(6):  # past the silence that leads to a check
         assert _run(w)["token_check"] == "skipped_events_recent"
     assert w.sfdc.calls == []
+
+
+def test_the_number_of_rejected_positions_remembered_is_the_one_in_the_guide():
+    assert handler_module.MAX_REJECTED_POSITIONS == 200
 
 
 def test_rejected_positions_keep_the_newest_past_the_cap(monkeypatch, caplog):
