@@ -1399,12 +1399,17 @@ with a different id and so appear as a second run.
 When the channel had been read to its end within the last 48 hours, the collector tells these events
 from new ones by their creation time against the saved `read_at`, logs `re-read events already
 collected after a rejected saved position` with their count in `reread_events`, and counts them in
-`replay.reread_events`. The count is a lower bound:
+`replay.reread_events`. The count is normally a lower bound:
 
 - events read in the runs since `read_at` was last saved (it is saved at most once an hour) are
   delivered again but not counted;
 - a re-read that doesn't finish in one run (`complete: false`) is counted only in that run: the
   next runs read the rest without counting it.
+
+It can be too high in one case: Salesforce delivered the event at a rejected position again but not yet
+the newer events after it, so `read_at` became current before they were read. If the position is then
+rejected before they arrive, they are counted as read before, and the rejection is logged as a quiet
+expiry and not as a possible gap. They are still collected if Salesforce keeps them.
 
 `complete: true` means the run reached an event created after `read_at`, or the end of the channel.
 The collector remembers a rejected position for four days (`rejected_positions` in `checkpoint.json`)
@@ -1431,12 +1436,14 @@ followed by `RESOURCE_EXHAUSTED`; the collector then pauses reading (see
 tell old events from new ones, so it doesn't count them.
 
 `checkpoint.json` records, under `read_at`, when each channel was last read to its end. The time is
-updated at most once an hour and is never newer than the last event read on the channel. It is
-dropped when a read receives events but stops before reaching the channel's end (for example at the
-end of the read budget while catching up on a backlog). A read that receives nothing only keeps the
-time fresh while the collector runs. A read that receives only events at rejected positions that an
-earlier run already handled counts as reaching the channel's end: it makes the time current, also when
-it was old or missing.
+updated at most once an hour. It is dropped when a read receives events but stops before reaching the
+channel's end (for example at the end of the read budget while catching up on a backlog). It is never
+newer than the last event read on the channel, except when a read:
+
+- ends with a keep-alive, which Salesforce sends when there is nothing more to deliver;
+- receives nothing: this only keeps the time fresh while the collector runs;
+- receives only events at rejected positions that an earlier run already handled: this counts as
+  reaching the channel's end and makes the time current, also when it was old or missing.
 
 A channel can therefore log `errors.replay_id_invalid` once although nothing was lost, when its saved
 position expires after it stayed quiet and:

@@ -976,16 +976,17 @@ class _Invocation:
         other time changes only on a read that proves its position (``ChannelReader.position_proven``).
         All channels that may be refreshed are refreshed together, once one is due: one write an hour.
 
-        The time is never newer than the last event read on the channel in this pass: events arrive in
-        publish order, so every event after the position was published after it, whatever made the
-        channel look drained. Only a keep-alive (sent at the head of the channel) as the last item, or
-        nothing received, gives the subscription time. An undecodable last event, or events without a
-        creation time, give the last known event time of the pass, or no time at all.
+        The time is never newer than the last event read on the channel in this pass, except as said for
+        rejected positions below: events arrive in publish order, so every event after the position was
+        published after it, whatever made the channel look drained. Only a keep-alive (sent at the head of
+        the channel) as the last item, or nothing received, gives the subscription time. An undecodable
+        last event, or events without a creation time, give the last known event time of the pass, or no
+        time at all.
 
         Rejected positions: a read that receives only events it handled in an earlier pass (they come again
         in every run) is like one that ends with a keep-alive: it gives the subscription time. A re-read
         that ends at a rejected position gives the time of that event, unless the saved time is newer and
-        every remembered rejected position was passed: then all it covers was read again, and it is kept.
+        the event at the latest rejected position was read again: then the saved time is kept.
         """
         eligible: list = []
         due = False
@@ -1011,8 +1012,9 @@ class _Invocation:
             if at is None:
                 continue  # no usable time: keep what is saved
             if at_rejected and saved is not None and at < saved <= r.subscribed_at:
-                if all(p["read_again"] for p in self.rejected_positions[r.topic].values()):
-                    continue  # the whole re-read: the saved time still holds
+                # Only the latest: an older one may have no event left to deliver, and would never be passed.
+                if max(self.rejected_positions[r.topic].values(), key=lambda p: _ts(p["at"]))["read_again"]:
+                    continue  # read again up to where the channel was: the saved time still holds
             age = at - saved if saved is not None else None
             running = age is not None and 0 <= age < CONTINUOUS_READ_SECONDS
             if not running and not r.position_proven:

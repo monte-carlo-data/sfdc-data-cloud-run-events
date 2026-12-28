@@ -2402,6 +2402,46 @@ def test_a_re_read_that_pauses_at_an_older_rejected_position_gives_no_newer_read
     assert time.time() - _read_at(w, "data_stream") > 2.9 * 3600
 
 
+def test_a_new_undecodable_event_after_the_repeated_one_gives_no_newer_read_time():
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_backlog(w, 2, hours_ago=3)
+    w.invoke()
+    w.org.rejected_replay_ids.add(rid_bytes(replay_of(w, "data_stream")))
+    w.invoke()
+    w.invoke()  # receives only the event at the rejected position
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(time.time() - 5400)}})
+    w.org.events[DS_TOPIC].append((w.org._next, b"\xff\xff\xff"))  # not valid Avro
+    w.org._next += 1
+    w.invoke()
+    assert replay_of(w, "data_stream") == w.org._next - 1
+    assert time.time() - _read_at(w, "data_stream") > 1.4 * 3600
+
+
+def test_a_rejected_position_whose_event_expired_does_not_age_the_read_time_of_a_later_re_read(caplog):
+    """A quiet expiry leaves a remembered position whose event never comes again."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.invoke()  # the quiet expiry
+    created = int((time.time() - 60 * 3600) * 1000)
+    w.org.publish("data_stream", ds_event(1), created_ms=created)
+    last = w.org.publish("data_stream", ds_event(2), created_ms=created + 1000)
+    w.invoke()
+    saved = time.time() - 120
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(saved)}})
+    assert [p["read_again"] for p in w.checkpoint()["rejected_positions"][DS_TOPIC].values()] == [False]
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(saved, abs=0.01)
+    w.org.rejected_replay_ids.add(rid_bytes(last - 1))
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    counters = _summary_counters(caplog)
+    assert counters["replay"] == {"expired_after_quiet": 1, "reread_events": 2} and not counters["errors"]
+
+
 def test_old_and_malformed_rejected_positions_are_forgotten():
     w = World(jobs=JOBS)
     now = time.time()
