@@ -2317,6 +2317,45 @@ def test_a_keep_alive_at_the_rejected_position_does_not_count_as_its_event():
     w.org.events[DS_TOPIC].extend(kept)
     w.invoke()
     assert len(w.pusher.runs) == 2
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"] and w.checkpoint()["anchors"][DS_TOPIC] == 0
+
+
+@pytest.mark.parametrize("rejected_kept", [1, 2])
+def test_an_event_from_before_the_run_is_collected_when_only_rejected_events_are_kept(rejected_kept):
+    """The rejected run receives nothing; the next one receives only events at rejected positions. With no
+    position to save, the channel must not be taken for a new one, which skips older events."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=rejected_kept)
+    w.org.rejected_replay_ids |= {rid_bytes(last - i) for i in range(rejected_kept)}
+    for _ in range(rejected_kept - 1):
+        w.invoke()  # goes back to the event before, which is rejected next
+    w.org.first_delay[DS_TOPIC] = 30.0
+    w.invoke()
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"]
+    w.org.first_delay.clear()
+    w.invoke()
+    late = w.org.publish("data_stream", ds_event(9), created_ms=int((time.time() - 300) * 1000))
+    w.invoke()  # after a pause: the event is 5 minutes old
+    assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 9000}" and replay_of(w, "data_stream") == late
+
+
+def test_a_save_in_the_middle_of_the_rejected_run_does_not_make_the_channel_a_new_one(monkeypatch):
+    """Runs of another channel are pushed and saved before the re-read delivers anything; the next push fails."""
+    monkeypatch.setattr(handler_module, "BATCH_LIMIT", 1)
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=1)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.first_delay.update({DS_TOPIC: 30.0, TOPICS["data_graph"]: 0.3})  # the rejection comes first
+    _publish_state(w, "data_graph", 100)
+    _publish_state(w, "data_graph", 50, done=True)
+    w.pusher.fail_on = {w.pusher.calls + 2}
+    assert w.invoke()["status"] == "push_failed"
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"] and w.checkpoint()["anchors"][DS_TOPIC] == 0
+    w.org.first_delay.clear()
+    w.org.publish("data_stream", ds_event(9), created_ms=int((time.time() - 300) * 1000))
+    _expire_push_backoff(w)
+    w.invoke()
+    assert f"{DS_ID}:{T0 + 9000}" in {r["run_source_id"] for r in w.pusher.runs}
 
 
 def test_a_failed_push_during_the_re_read_does_not_record_the_rejected_position():

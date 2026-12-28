@@ -1398,17 +1398,23 @@ A run sent again with the same id is updated in Monte Carlo, not duplicated.
 time of the first event the collector reads for the run. A run appears a second time, under another id,
 when all of these are true:
 
-- Salesforce rejected the channel's saved position while it still kept older events, so the collector
-  reads the channel again;
+- Salesforce rejected the channel's saved position while it still kept events the collector had already
+  read, so it delivers them again;
 - the run had already finished and been sent to Monte Carlo;
 - Salesforce no longer keeps the event that opened the run, but still keeps a later event of the same
   run, such as the one that ended it.
 
 The second run has the same final status and a start time that is too late; the first one doesn't change.
-It should be rare, because the run must have started just before the oldest event Salesforce keeps and
-ended just after it. The collector doesn't detect or remove it. Data Stream runs are not affected: each
-of their events carries the start time of its run, so their id stays the same. A rollback to 0.4.1 or
-earlier can also cause one extra run: see [What a rollback changes](#what-a-rollback-changes).
+On a busy channel this should be rare, because the run must have started just before the oldest event
+Salesforce keeps and ended just after it. It is more likely on a quiet channel after Salesforce rejects
+the position of the event that ended a run: the collector then keeps the position of the event before it,
+often the one that opened the run. If no new event arrives for about 72 hours, that event expires first.
+If Salesforce then rejects its position too while it still keeps the event that ended the run, that event
+is read again on its own and appears as a second run.
+
+The collector doesn't detect or remove the second run. Data Stream runs are not affected: each of their
+events carries the start time of its run, so their id stays the same. A rollback to 0.4.1 or earlier can
+also cause one extra run: see [What a rollback changes](#what-a-rollback-changes).
 
 When the channel had been read to its end within the last 48 hours, the collector tells these events
 from new ones by their creation time against the saved `read_at`, logs `re-read events already

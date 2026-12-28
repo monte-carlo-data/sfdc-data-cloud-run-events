@@ -763,6 +763,9 @@ class _Invocation:
                     extra={"topic": topic, "limit": MAX_REJECTED_POSITIONS},
                 )
             self.rejected_positions[topic] = dict(list(ids.items())[-MAX_REJECTED_POSITIONS:])
+            # From here on the channel may have no position to save: a save in the middle of this pass needs
+            # an anchor too. 0 skips nothing.
+            self.anchors.setdefault(topic, 0)
             return
         rejected = self.rejected_positions.get(topic, {}).get(replay_id)
         self.at_rejected[topic] = rejected is not None
@@ -798,8 +801,10 @@ class _Invocation:
             if created is not None and created < anchor:
                 self.counters.inc("events", "before_anchor")
                 return
-            if created is not None:
-                del self.anchors[topic]  # events arrive in publish order: the rest are newer
+            if created is not None and rejected is None:
+                # Events arrive in publish order: the rest are newer. An event at a rejected position gives no
+                # position to save, so the anchor stays: with neither, the channel would be taken for a new one.
+                del self.anchors[topic]
         self._handle(channel_type, event, replay_id=replay_id)
 
     def _count_reread(self, topic: str, created_ms: int | None) -> None:
