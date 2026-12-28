@@ -39,6 +39,7 @@ from .config import Config
 from .counters import Counters
 from .jobs import SKIP, fetch_jobs, resolve
 from .logs import configure as configure_logging
+from .pubsub import POSITION_REJECTED, QUIET_EXPIRY_MAX_SECONDS, ChannelReader, new_channel, new_stub
 from .pusher import BATCH_LIMIT, Pusher, PushError
 from .runs import RunBuilder, is_known_status, raw_status, to_ms
 from .secrets_source import load_secret
@@ -130,8 +131,6 @@ class Deps:
 
 
 def _default_pubsub_factory():
-    from .pubsub import new_channel, new_stub
-
     channel = new_channel()
     return new_stub(channel), channel.close
 
@@ -747,13 +746,12 @@ class _Invocation:
             )
 
     def _consume(self, item: tuple) -> None:
-        from .pubsub import POSITION_REJECTED
-
         channel_type, event, replay_id = item
         topic = self.cfg.topics[channel_type]
         if event is POSITION_REJECTED:
             # From EARLIEST: the events at earlier rejected positions come again with those before them, too.
             ids = {i: {**v, "read_again": False} for i, v in self.rejected_positions.get(topic, {}).items()}
+            ids.pop(replay_id, None)  # rejected again: it becomes the newest, so keep the ids in that order
             ids[replay_id] = {"at": _iso(time.time()), "read_again": False}
             if len(ids) > MAX_REJECTED_POSITIONS:
                 self.counters.inc("replay", "rejected_positions_full")
@@ -891,8 +889,6 @@ class _Invocation:
         self.summary["token_check_result"] = result
 
     def _read(self) -> None:
-        from .pubsub import QUIET_EXPIRY_MAX_SECONDS, ChannelReader
-
         now = time.monotonic()
         latest_end = self.hard_deadline - PUSH_RESERVE_SECONDS
         read_end = min(now + self.cfg.read_budget_seconds, latest_end)
@@ -1018,7 +1014,7 @@ class _Invocation:
                 continue  # no usable time: keep what is saved
             if at_rejected and saved is not None and at < saved <= r.subscribed_at:
                 # Only the latest: an older one may have no event left to deliver, and would never be passed.
-                if max(self.rejected_positions[r.topic].values(), key=lambda p: _ts(p["at"]))["read_again"]:
+                if list(self.rejected_positions[r.topic].values())[-1]["read_again"]:
                     continue  # read again up to where the channel was: the saved time still holds
             age = at - saved if saved is not None else None
             running = age is not None and 0 <= age < CONTINUOUS_READ_SECONDS

@@ -2339,6 +2339,20 @@ def test_an_event_from_before_the_run_is_collected_when_only_rejected_events_are
     assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 9000}" and replay_of(w, "data_stream") == late
 
 
+def test_a_rejection_keeps_the_anchor_of_a_new_channel():
+    """Only events from before the collector first ran were read: the re-read must skip them again."""
+    w = World(jobs=JOBS)
+    for i in (1, 2):
+        last = w.org.publish("data_stream", ds_event(i), created_ms=int((time.time() - 3600) * 1000))
+    w.invoke()  # first install
+    anchor = w.checkpoint()["anchors"][DS_TOPIC]
+    assert anchor > 0 and replay_of(w, "data_stream") == last
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert w.pusher.runs == [] and w.checkpoint()["anchors"][DS_TOPIC] == anchor
+    assert replay_of(w, "data_stream") == last - 1
+
+
 def test_a_save_in_the_middle_of_the_rejected_run_does_not_make_the_channel_a_new_one(monkeypatch):
     """Runs of another channel are pushed and saved before the re-read delivers anything; the next push fails."""
     monkeypatch.setattr(handler_module, "BATCH_LIMIT", 1)
@@ -2481,6 +2495,25 @@ def test_a_rejected_position_whose_event_expired_does_not_age_the_read_time_of_a
     assert counters["replay"] == {"expired_after_quiet": 1, "reread_events": 2} and not counters["errors"]
 
 
+def test_the_latest_rejected_position_is_the_last_one_added_whatever_its_time():
+    """Two rejections can have the same time, or the clock can step back between them."""
+    w = World(jobs=JOBS)
+    seed(w)
+    created = int((time.time() - 60 * 3600) * 1000)
+    w.org.publish("data_stream", ds_event(1), created_ms=created)
+    last = w.org.publish("data_stream", ds_event(2), created_ms=created + 1000)
+    w.invoke()
+    saved = time.time() - 120
+    expired = {base64.b64encode(rid_bytes(0)).decode(): {"at": _iso(time.time() + 60), "read_again": False}}
+    w.s3.put_json(
+        "checkpoint.json",
+        {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(saved)}, "rejected_positions": {DS_TOPIC: expired}},
+    )
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(saved, abs=0.01)
+
+
 def test_old_and_malformed_rejected_positions_are_forgotten():
     w = World(jobs=JOBS)
     now = time.time()
@@ -2547,6 +2580,23 @@ def test_rejected_positions_keep_the_newest_past_the_cap(monkeypatch, caplog):
     assert set(w.checkpoint()["rejected_positions"][DS_TOPIC]) == {
         base64.b64encode(rid_bytes(last - i)).decode() for i in (1, 2)
     }
+
+
+def test_a_position_rejected_again_counts_as_the_newest_past_the_cap(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_REJECTED_POSITIONS", 2)
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=5)
+    again, other, before = (base64.b64encode(rid_bytes(i)).decode() for i in (last, last - 3, last - 1))
+    remembered = {
+        again: {"at": _iso(time.time() - 7200), "read_again": True},
+        other: {"at": _iso(time.time() - 3600), "read_again": True},
+    }
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "rejected_positions": {DS_TOPIC: remembered}})
+    w.org.rejected_replay_ids |= {rid_bytes(last), rid_bytes(last - 1)}
+    w.invoke()
+    assert list(w.checkpoint()["rejected_positions"][DS_TOPIC]) == [other, again]
+    w.invoke()  # the event before is rejected too: past the cap
+    assert list(w.checkpoint()["rejected_positions"][DS_TOPIC]) == [again, before]
 
 
 def test_past_the_cap_a_new_event_is_still_collected_and_ends_the_re_reads(monkeypatch):
