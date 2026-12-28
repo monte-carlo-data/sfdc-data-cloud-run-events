@@ -1392,9 +1392,23 @@ Salesforce can also reject a position while it still keeps older events (for exa
 edited `checkpoint.json`). The channel is then read again from its oldest kept event: up to about 72
 hours of its events, which count against the org's event delivery allocation (see
 [Salesforce API and event usage](#salesforce-api-and-event-usage)) and are sent to Monte Carlo again.
-A run sent again with the same id is updated in Monte Carlo, not duplicated. A Data Graph or Search
-Index run that had already finished, and whose opening event Salesforce no longer keeps, can be sent
-with a different id and so appear as a second run.
+A run sent again with the same id is updated in Monte Carlo, not duplicated.
+
+**Known limit: a Data Graph or Search Index run can appear twice.** The id of these runs contains the
+time of the first event the collector reads for the run. A run appears a second time, under another id,
+when all of these are true:
+
+- Salesforce rejected the channel's saved position while it still kept older events, so the collector
+  reads the channel again;
+- the run had already finished and been sent to Monte Carlo;
+- Salesforce no longer keeps the event that opened the run, but still keeps a later event of the same
+  run, such as the one that ended it.
+
+The second run has the same final status and a start time that is too late; the first one doesn't change.
+It should be rare, because the run must have started just before the oldest event Salesforce keeps and
+ended just after it. The collector doesn't detect or remove it. Data Stream runs are not affected: each
+of their events carries the start time of its run, so their id stays the same. A rollback to 0.4.1 or
+earlier can also cause one extra run: see [What a rollback changes](#what-a-rollback-changes).
 
 When the channel had been read to its end within the last 48 hours, the collector tells these events
 from new ones by their creation time against the saved `read_at`, logs `re-read events already
