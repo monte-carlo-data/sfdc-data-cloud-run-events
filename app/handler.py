@@ -85,6 +85,10 @@ MAX_SKIP_ROUNDS = 3
 # Pub/Sub keeps events 72 hours: after that no re-read can rebuild the run.
 SKIPPED_RUN_MAX_AGE_SECONDS = 4 * 24 * 3600
 MAX_SKIPPED_RUNS = 1000
+# Replay ids Salesforce rejected are remembered per channel, so they are not saved as its position again.
+# As long as skipped runs: by then Salesforce no longer keeps the event, so it cannot come back.
+REJECTED_POSITION_MAX_AGE_SECONDS = SKIPPED_RUN_MAX_AGE_SECONDS
+MAX_REJECTED_POSITIONS = 20
 # Field errors logged per skipped run, and the length kept of each.
 MAX_FIELD_ERRORS = 10
 FIELD_ERROR_CHARS = 200
@@ -311,8 +315,7 @@ class _Invocation:
     def run(self) -> None:
         self.org_id = self.sfdc.org_id
         checkpoint = self._load_checkpoint()
-        self.saved_replay_ids: dict[str, str] = dict(checkpoint.get("replay_ids") or {})
-        self.replay_ids = dict(self.saved_replay_ids)
+        self.replay_ids: dict[str, str] = dict(checkpoint.get("replay_ids") or {})
         self.builder = RunBuilder(checkpoint.get("open_runs"))
         self.held: list[dict] = list(checkpoint.get("held_events") or [])
         self.paused_until = _ts(checkpoint.get("paused_until"))
@@ -350,6 +353,12 @@ class _Invocation:
             for t, v in (saved_read_at if isinstance(saved_read_at, dict) else {}).items()
             if t in enabled and (ts := _ts(v)) is not None
         }
+        # Per channel: the replay ids Salesforce rejected -> {"at": when, "read_again": whether its event was
+        # handled again since}. The position never moves to one: it would be rejected again, and all of the
+        # history read again. The channel goes on from the event before it, so its event comes back in every
+        # run. It is handled once per re-read, with the events before it (it can end a run they show as in
+        # progress), and only counted after that.
+        self.rejected_positions = self._load_rejected(checkpoint.get("rejected_positions"), enabled)
         self.committed = _copy(self._state())  # the state the saved checkpoint stands for
         self.last_saved = _copy(self.committed) if checkpoint else None
         start_ms = int(time.time() * 1000)
@@ -433,11 +442,8 @@ class _Invocation:
         return cp
 
     def _state(self) -> dict:
-        replay_ids = dict(self.replay_ids)
-        for r in self.readers:
-            # A rejected replay id must not be saved again: drop it unless a new event replaced it.
-            if r.replay_reset and replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
-                replay_ids.pop(r.topic, None)
+        # A rejected replay id is not saved again: the channel has no position until an event replaces it.
+        replay_ids = {t: r for t, r in self.replay_ids.items() if not self._is_rejected(t, r)}
         return {
             "version": STATE_VERSION,
             "org_id": self.org_id,
@@ -451,6 +457,7 @@ class _Invocation:
             "stalled_topics": dict(self.stalled_topics),
             "anchors": dict(self.anchors),
             "read_at": {t: _iso(ts) for t, ts in self.read_at.items()},
+            "rejected_positions": {t: dict(ids) for t, ids in self.rejected_positions.items()},
             "skipped_runs": dict(self.skipped_runs),
         }
 
@@ -495,6 +502,24 @@ class _Invocation:
             for k, v in (saved if isinstance(saved, dict) else {}).items()
             if isinstance(k, str) and (ts := _ts(v)) is not None and ts >= cutoff
         }
+
+    def _load_rejected(self, saved, enabled: set[str]) -> dict[str, dict[str, dict]]:
+        cutoff = time.time() - REJECTED_POSITION_MAX_AGE_SECONDS
+        out: dict[str, dict[str, dict]] = {}
+        for topic, ids in (saved if isinstance(saved, dict) else {}).items():
+            if topic not in enabled or not isinstance(ids, dict):
+                continue
+            recent = {
+                i: {"at": v["at"], "read_again": v.get("read_again") is True}
+                for i, v in ids.items()
+                if isinstance(v, dict) and (ts := _ts(v.get("at"))) is not None and ts >= cutoff
+            }
+            if recent:
+                out[topic] = recent
+        return out
+
+    def _is_rejected(self, topic: str, replay_id: str | None) -> bool:
+        return replay_id in self.rejected_positions.get(topic, ())
 
     def _save_push_backoff(self) -> None:
         """Record the failed push on top of the last committed state (positions not advanced)."""
@@ -721,13 +746,27 @@ class _Invocation:
             )
 
     def _consume(self, item: tuple) -> None:
+        from .pubsub import POSITION_REJECTED
+
         channel_type, event, replay_id = item
         topic = self.cfg.topics[channel_type]
-        # Position first: a batch pushed while handling this event covers it.
-        self.replay_ids[topic] = replay_id
+        if event is POSITION_REJECTED:
+            # From EARLIEST: the events at earlier rejected positions come again with those before them, too.
+            ids = {i: {**v, "read_again": False} for i, v in self.rejected_positions.get(topic, {}).items()}
+            ids[replay_id] = {"at": _iso(time.time()), "read_again": False}
+            self.rejected_positions[topic] = dict(list(ids.items())[-MAX_REJECTED_POSITIONS:])
+            return
+        rejected = self.rejected_positions.get(topic, {}).get(replay_id)
+        self.at_rejected[topic] = rejected is not None
+        read_again = rejected is not None and rejected["read_again"]
+        if rejected is None:
+            # Position first: a batch pushed while handling this event covers it.
+            self.replay_ids[topic] = replay_id
+        elif event is not None:
+            self.rejected_positions[topic][replay_id] = {**rejected, "read_again": True}
         if replay_id in (self.stalled_topics.get(topic) or ()):
             self.passed.setdefault(topic, set()).add(replay_id)
-        if event is not None:
+        if event is not None and not read_again:
             self.unsaved_events[topic] = replay_id
         self.last_was_keepalive[topic] = event is None
         created = to_ms(event.get("CreatedDate")) or to_ms(event.get("EventCreationDate")) if event else None
@@ -737,9 +776,13 @@ class _Invocation:
             self.counters.inc("keepalives", channel_type)
             return
         self.counters.inc("events", channel_type)
-        self._count_reread(topic, created)
-        # Pub/Sub delivers nothing with a token Salesforce no longer honours: an event proves it.
+        if not read_again:
+            self._count_reread(topic, created)
+        # Pub/Sub delivers nothing with a token Salesforce no longer honours: an event proves it, also one
+        # delivered again.
         self.sfdc.mark_alive()
+        if read_again:
+            return
         anchor = self.anchors.get(topic)
         if anchor is not None:
             if created is not None and created < anchor:
@@ -757,8 +800,8 @@ class _Invocation:
         event, and EARLIEST delivers only new ones; a rejection while older events are still kept makes
         Salesforce deliver them all again. The count shows that cost; nothing else changes.
 
-        A re-read that ends at the rejected position does not save it again, so the next invocation reads
-        the channel from EARLIEST once more, without a rejection (``reread_follow_up``): counted the same way.
+        When the rejected run received nothing it could save as the position, the next invocation reads the
+        channel from EARLIEST again, without a rejection (``reread_follow_up``): counted the same way.
         """
         reader = self.readers_by_topic.get(topic)
         if reader is None or reader.read_at is None or created_ms is None:
@@ -847,12 +890,15 @@ class _Invocation:
         # seconds) of the last event read that had one. They bound the read time (``_record_read_at``).
         self.last_was_keepalive: dict[str, bool] = {}
         self.last_event_at: dict[str, float] = {}
+        # Per channel in this pass: whether the last item was at a rejected position.
+        self.at_rejected: dict[str, bool] = {}
         # Per channel: events read again after a rejected replay id (``_count_reread``), and whether an
         # event newer than the last read was reached.
         self.reread: dict[str, int] = {}
         self.reread_done: set[str] = set()
-        # Channels read from EARLIEST again because the last pass ended at a rejected replay id (no saved
-        # position, anchor 0), with a read time recent enough to tell old events from new ones.
+        # Channels read from EARLIEST again because the rejected run read nothing it could save as the
+        # position (no saved position, anchor 0), with a read time recent enough to tell old
+        # events from new ones.
         now_s = time.time()
         self.reread_follow_up: set[str] = {
             t
@@ -882,8 +928,8 @@ class _Invocation:
             for r in self.readers:
                 r.join(timeout=max(join_until - time.monotonic(), 0))
         for r in self.readers:
-            if r.replay_reset and self.replay_ids.get(r.topic) == self.saved_replay_ids.get(r.topic):
-                # Rejected and nothing read since: read everything retained next time, skipping none.
+            if r.replay_reset and self._is_rejected(r.topic, self.replay_ids.get(r.topic)):
+                # Rejected and no other position read since: read everything retained next time, skipping none.
                 self.anchors[r.topic] = 0
         self._log_rereads()
         if reason != "hard_deadline":  # once stopped, only the committed state is written again
@@ -923,6 +969,9 @@ class _Invocation:
         channel look drained. Only a keep-alive (sent at the head of the channel) as the last item, or
         nothing received, gives the subscription time. An undecodable last event, or events without a
         creation time, give the last known event time of the pass, or no time at all.
+
+        A read that ends with an event at a rejected position, already collected, is like one that receives
+        nothing: it refreshes a time that shows the collector kept running, and never sets an older one.
         """
         eligible: list = []
         due = False
@@ -935,12 +984,20 @@ class _Invocation:
                     self.read_at.pop(r.topic, None)
                 continue
             at: float | None = r.subscribed_at
-            if r.topic in self.last_was_keepalive and (r.undecodable_last or not self.last_was_keepalive[r.topic]):
+            saved = self.read_at.get(r.topic)
+            at_rejected = self.at_rejected.get(r.topic, False)
+            kept_running = saved is not None and 0 <= at - saved < CONTINUOUS_READ_SECONDS
+            if (
+                r.topic in self.last_was_keepalive
+                and (r.undecodable_last or not self.last_was_keepalive[r.topic])
+                and not (at_rejected and kept_running)
+            ):
                 event_at = self.last_event_at.get(r.topic)
                 at = min(at, event_at) if event_at is not None else None
             if at is None:
                 continue  # no usable time: keep what is saved
-            saved = self.read_at.get(r.topic)
+            if at_rejected and saved is not None and at < saved <= r.subscribed_at:
+                continue
             age = at - saved if saved is not None else None
             running = age is not None and 0 <= age < CONTINUOUS_READ_SECONDS
             if not running and not r.position_proven:

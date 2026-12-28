@@ -2,8 +2,10 @@
 
 Each ``ChannelReader`` runs on its own thread for the length of one invocation and puts
 ``(channel_type, event | None, replay_id_b64)`` on a shared queue (``event`` is ``None`` for a
-keep-alive, which still advances the position). The handler decides when a channel is drained and
-calls ``cancel()``; the reader never runs past the invocation.
+keep-alive, which still advances the position). When the saved replay id is rejected it puts
+``(channel_type, POSITION_REJECTED, rejected replay id)`` before anything read from EARLIEST. The
+handler decides when a channel is drained and calls ``cancel()``; the reader never runs past the
+invocation.
 
 A channel with no saved replay id (first run, or after its replay id was rejected) subscribes from
 EARLIEST: Pub/Sub only reveals a position with an event or a keep-alive (sent within 270 s), so a
@@ -74,6 +76,8 @@ MAX_BUFFERED_EVENTS = 2000
 # available:
 #   https://developer.salesforce.com/docs/platform/pub-sub-api/references/methods/subscribe-rpc.html
 QUIET_EXPIRY_MAX_SECONDS = 48 * 3600
+# Queued by a reader, in place of an event, when Salesforce rejected the saved replay id.
+POSITION_REJECTED = object()
 log = logging.getLogger(__name__)
 
 _SCHEMAS: dict[str, avro.schema.Schema] = {}  # schema id -> parsed schema, kept across warm invocations
@@ -140,7 +144,7 @@ class ChannelReader(threading.Thread):
         # The last item put on the queue was an event that could not be decoded (passed on as None,
         # like a keep-alive, but it carries no time and is not at the head of the channel).
         self.undecodable_last = False
-        self.replay_reset = False  # the saved replay id was rejected; it must not be reused
+        self.replay_reset = False  # the saved replay id was rejected
         # The rejected replay id was logged as expired after a quiet period (``read_at`` is recent): every
         # event created at or before ``read_at`` that this pass delivers was already read once.
         self.quiet_expiry = False
@@ -207,6 +211,9 @@ class ChannelReader(threading.Thread):
                 if code == grpc.StatusCode.INVALID_ARGUMENT and "replay" in details.lower() and not replay_retried:
                     replay_retried = True
                     self._log_rejected_replay_id(details)
+                    self.out.put(
+                        (self.channel_type, POSITION_REJECTED, base64.b64encode(self.replay_id or b"").decode())
+                    )
                     self.replay_id = None
                     self.replay_reset = True
                     continue
