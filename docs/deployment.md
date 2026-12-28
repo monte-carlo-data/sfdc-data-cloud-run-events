@@ -1455,8 +1455,12 @@ position expires after it stayed quiet and:
   after a pause;
 - the last read that received events on the channel stopped before its end.
 
-In each case the channel keeps an older time, or none, until its next event or keep-alive. This errs on
-the side of reporting a possible gap, and it clears by itself with the channel's next event.
+It can also happen when a re-read ends at a rejected position without receiving the event at the latest
+rejected one, and Salesforce rejects a position again in the very next run. One run later the time is
+current again.
+
+In the other cases the channel keeps an older time, or none, until its next event or keep-alive. This
+errs on the side of reporting a possible gap, and it clears by itself with the channel's next event.
 
 ## Runs Monte Carlo rejects
 
