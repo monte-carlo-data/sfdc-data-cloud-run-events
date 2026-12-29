@@ -448,8 +448,8 @@ checksum check still applies.
 
 The VPC option is in the template and the module of 0.4.0 and later. The template and the module of
 0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
-`KeepVpcPermissions` / `keep_vpc_permissions`, used to [leave the VPC](#leave-the-vpc), came after
-0.4.1.
+`KeepVpcPermissions` / `keep_vpc_permissions`, used to [leave the VPC](#leave-the-vpc), is in
+0.5.0 and later.
 
 If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
 security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
@@ -513,7 +513,7 @@ behind, and they block deleting the subnets and security groups they use. To avo
 two deployments and keep the permissions in the first one:
 
 1. Empty both VPC values and set `KeepVpcPermissions` / `keep_vpc_permissions` to true, in the same
-   deployment. If you run 0.4.1 or earlier, use a later version's template or module for it. From
+   deployment. If you run 0.4.1 or earlier, use the template or module of 0.5.0 or later for it. From
    then on the runs reach Salesforce and Monte Carlo from outside your VPC. If you don't want that,
    for example because you are about to remove the deployment, also [pause](#pause-and-resume) in
    this deployment: `ScheduleState=DISABLED` / `schedule_enabled = false`.
@@ -821,18 +821,20 @@ clear before the stalled runs are pushed (they are still retried). The other way
 by an earlier version clears only when a push is accepted, Salesforce no longer keeps the saved
 position, or that event type is no longer collected.
 
-Releases up to 0.4.1 can also read a `checkpoint.json` saved by a later one. They ignore the rejected
-positions it holds (`rejected_positions`) and drop them, so they read the history again as described in
-[Expired positions](#expired-positions). If a channel is still on the event before a rejected position
-when you roll back, the older release also takes the rejected event for a new one and sends it once more.
-For a Data Stream that updates the same run. For a Data Graph or a Search Index, an event that ended a
-run then appears as one extra run, with another id. To avoid it, roll back after a new event has arrived
-on that channel. A later upgrade starts without the rejected positions.
+Releases up to 0.4.1 can also read a `checkpoint.json` saved by 0.5.0 or later. They ignore the
+rejected positions it holds (`rejected_positions`) and drop them, so they read the history again as
+described in [Expired positions](#expired-positions). If a channel is still on the event before a
+rejected position when you roll back, the older release also takes the rejected event for a new one
+and sends it once more. For a Data Stream that updates the same run. For a Data Graph or a Search
+Index, an event that ended a run then appears as one extra run, with another id. To avoid it, roll
+back after a new event has arrived on that channel. A later upgrade starts without the rejected
+positions.
 
 The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
 rolling back to them takes it out of the VPC and leaves its network interfaces behind. To avoid that,
-[leave the VPC](#leave-the-vpc) first, with a version later than 0.4.1 (upgrade to one if you run
-0.4.0 or 0.4.1), and roll back once the interfaces are gone. Otherwise, [delete them by hand](#delete-interfaces-left-behind).
+[leave the VPC](#leave-the-vpc) first, with 0.5.0 or later (upgrade first if you run 0.4.0 or
+0.4.1), and roll back once the interfaces are gone. Otherwise,
+[delete them by hand](#delete-interfaces-left-behind).
 
 ## Pause and resume
 
@@ -1430,8 +1432,8 @@ keeps the events around it. The `invocation summary` line counts each one:
 |---|---|
 | `replay.expired_after_quiet` | Salesforce rejected the channel's saved position, and the collector had read the channel to its end within the last 48 hours: no event was missed (logged as a warning). Usually the channel had no event for longer than Salesforce keeps events |
 | `errors.replay_id_invalid` | The collector had not read the channel to its end within the last 48 hours (or doesn't know when it last did): events from before the oldest one Salesforce keeps may be missing (logged as an error) |
-| `replay.rejected_positions_full` | Releases after 0.4.1. Salesforce rejected more than 200 positions of one channel within four days, more than the collector remembers (logged as a warning, see below) |
-| `replay.reread_events` | Releases after 0.4.0. At least this many events Salesforce delivered again after a rejected position that the collector had already read (logged as a warning, see below) |
+| `replay.rejected_positions_full` | 0.5.0 and later. Salesforce rejected more than 200 positions of one channel within four days, more than the collector remembers (logged as a warning, see below) |
+| `replay.reread_events` | 0.4.1 and later. At least this many events Salesforce delivered again after a rejected position that the collector had already read (logged as a warning, see below) |
 
 In both cases the collector reads the channel again from the oldest event Salesforce keeps.
 
@@ -1726,7 +1728,7 @@ with a `level` and a `msg`.
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
 | `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). 0.4.0 and later |
 | `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. 0.4.0 and later |
-| `KeepVpcPermissions` | `keep_vpc_permissions` | `false` | `true` keeps the role's EC2 network interface permissions after the function leaves the VPC, until Lambda has deleted its interfaces (see [Leave the VPC](#leave-the-vpc)). Later than 0.4.1 |
+| `KeepVpcPermissions` | `keep_vpc_permissions` | `false` | `true` keeps the role's EC2 network interface permissions after the function leaves the VPC, until Lambda has deleted its interfaces (see [Leave the VPC](#leave-the-vpc)). 0.5.0 and later |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |
 | `LogRetentionDays` | `log_retention_days` | `30` | Log retention |
 | `PushStalledAlarmSeconds` | `push_stalled_alarm_seconds` | `1800` | How long runs may wait to reach Monte Carlo before the push-stalled alarm fires (minimum 300) |
