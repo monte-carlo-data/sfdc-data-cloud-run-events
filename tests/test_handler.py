@@ -2210,22 +2210,426 @@ def test_the_re_read_is_counted_only_on_the_invocation_that_was_rejected(caplog)
     assert not _reread_lines(caplog) and not _summary_counters(caplog)["replay"]
 
 
-def test_a_re_read_that_ends_at_the_rejected_position_counts_the_next_read_too(caplog):
-    """The rejected position is not saved again, so the next run reads from EARLIEST once more: counted."""
+def _subscribed_from(w: World, topic: str = DS_TOPIC) -> list[int | None]:
+    """Replay id of each subscription of the channel; None for EARLIEST."""
+    return [int.from_bytes(r, "big") if r is not None else None for t, r, _ in w.org.subscribes if t == topic]
+
+
+def test_while_a_position_stays_rejected_the_history_is_read_again_only_once(caplog):
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=3)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.subscribes.clear()
+    w.invoke()  # rejected: reads all three events again and ends at the rejected position
+    assert replay_of(w, "data_stream") == last - 1
+    pushed, puts = len(w.pusher.runs), len(w.s3.puts)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        for _ in range(4):
+            w.invoke()
+    assert _subscribed_from(w) == [last, None] + [last - 1] * 4  # rejected once, EARLIEST once
+    assert len(w.pusher.runs) == pushed  # the event at the rejected position is sent again only once
+    assert len(w.s3.puts) == puts  # and the checkpoint does not change
+    assert not _reread_lines(caplog) and not _replay_lines(caplog)
+    new = w.org.publish("data_stream", ds_event(4))
+    w.invoke()
+    assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 4000}" and len(w.pusher.runs) == pushed + 1
+    assert replay_of(w, "data_stream") == new
+    w.invoke()
+    assert _subscribed_from(w)[-1] == new
+
+
+def test_a_rejected_position_that_is_the_only_event_kept_is_not_sent_or_reported_again(caplog):
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=1)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.subscribes.clear()
+    w.invoke()
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"]  # nothing before it to go on from
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            w.invoke()
+    assert _subscribed_from(w) == [last] + [None] * 4
+    assert len(w.pusher.runs) == 2 and not _reread_lines(caplog) and not _replay_lines(caplog)
+    new = w.org.publish("data_stream", ds_event(2))
+    w.invoke()
+    assert len(w.pusher.runs) == 3 and replay_of(w, "data_stream") == new
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["one_invocation", "several_invocations"])
+def test_a_run_ended_at_the_rejected_position_does_not_go_back_to_in_progress(cut):
+    """The re-read sends its earlier event again, as in progress: its end must be sent again after it."""
+    w = World(jobs=JOBS)
+    seed(w)
+    for i in range(1, 100):
+        w.org.publish("data_stream", ds_event(i))
+    w.org.publish("data_stream", ds_event(100, status="IN_PROGRESS"))
+    last = w.org.publish("data_stream", ds_event(100))  # the end of the same run, in the second batch
+    w.invoke()
+    assert len(w.pusher.runs) == 101
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    if cut:
+        w.cfg.read_budget_seconds, w.cfg.quiet_seconds = 1.0, 30.0
+        w.org.batch_gap[DS_TOPIC] = 60.0
+        assert w.invoke()["read"] == "budget"
+        assert w.pusher.runs[-1]["status"] == "in_progress"
+        w.cfg.quiet_seconds = 0.2
+    for _ in range(3):
+        w.invoke()
+    assert len(w.pusher.runs) == 202
+    assert w.pusher.runs[-1]["status"] == "success" and w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 100_000}"
+
+
+def test_a_second_rejected_position_goes_back_one_event_more():
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=4)
+    w.org.rejected_replay_ids |= {rid_bytes(last), rid_bytes(last - 1)}
+    w.org.subscribes.clear()
+    for _ in range(4):
+        w.invoke()
+    assert _subscribed_from(w) == [last, None, last - 1, None, last - 2, last - 2]
+    assert set(w.checkpoint()["rejected_positions"][DS_TOPIC]) == {
+        base64.b64encode(rid_bytes(r)).decode() for r in (last, last - 1)
+    }
+
+
+def test_a_keep_alive_at_the_rejected_position_does_not_save_it_again():
     w = World(jobs=JOBS)
     last = _quiet_channel_with_retained_history(w, n=2)
     w.org.rejected_replay_ids.add(rid_bytes(last))
-    w.invoke()  # re-reads both events and ends at the rejected position
+    w.org.keepalive.add(DS_TOPIC)  # it carries the last event's replay id
+    w.invoke()
+    assert replay_of(w, "data_stream") == last - 1
+
+
+def test_a_keep_alive_at_the_rejected_position_does_not_count_as_its_event():
+    """The event itself has not come again yet: it is still handled when it does."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=1)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    kept = w.org.events[DS_TOPIC][:]
+    w.org.events[DS_TOPIC].clear()  # not delivered in this run
+    w.org.keepalive.add(DS_TOPIC)
+    w.org.keepalive_id[DS_TOPIC] = last
+    w.invoke()
+    assert [p["read_again"] for p in w.checkpoint()["rejected_positions"][DS_TOPIC].values()] == [False]
+    w.org.events[DS_TOPIC].extend(kept)
+    w.invoke()
+    assert len(w.pusher.runs) == 2
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"] and w.checkpoint()["anchors"][DS_TOPIC] == 0
+
+
+@pytest.mark.parametrize("rejected_kept", [1, 2])
+def test_an_event_from_before_the_run_is_collected_when_only_rejected_events_are_kept(rejected_kept):
+    """The rejected run receives nothing; the next one receives only events at rejected positions. With no
+    position to save, the channel must not be taken for a new one, which skips older events."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=rejected_kept)
+    w.org.rejected_replay_ids |= {rid_bytes(last - i) for i in range(rejected_kept)}
+    for _ in range(rejected_kept - 1):
+        w.invoke()  # goes back to the event before, which is rejected next
+    w.org.first_delay[DS_TOPIC] = 30.0
+    w.invoke()
     assert DS_TOPIC not in w.checkpoint()["replay_ids"]
-    pushed_before = len(w.pusher.runs)
+    w.org.first_delay.clear()
+    w.invoke()
+    late = w.org.publish("data_stream", ds_event(9), created_ms=int((time.time() - 300) * 1000))
+    w.invoke()  # after a pause: the event is 5 minutes old
+    assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 9000}" and replay_of(w, "data_stream") == late
+
+
+def test_a_rejection_keeps_the_anchor_of_a_new_channel():
+    """Only events from before the collector first ran were read: the re-read must skip them again."""
+    w = World(jobs=JOBS)
+    for i in (1, 2):
+        last = w.org.publish("data_stream", ds_event(i), created_ms=int((time.time() - 3600) * 1000))
+    w.invoke()  # first install
+    anchor = w.checkpoint()["anchors"][DS_TOPIC]
+    assert anchor > 0 and replay_of(w, "data_stream") == last
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert w.pusher.runs == [] and w.checkpoint()["anchors"][DS_TOPIC] == anchor
+    assert replay_of(w, "data_stream") == last - 1
+
+
+def test_a_save_in_the_middle_of_the_rejected_run_does_not_make_the_channel_a_new_one(monkeypatch):
+    """Runs of another channel are pushed and saved before the re-read delivers anything; the next push fails."""
+    monkeypatch.setattr(handler_module, "BATCH_LIMIT", 1)
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=1)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.first_delay.update({DS_TOPIC: 30.0, TOPICS["data_graph"]: 0.3})  # the rejection comes first
+    _publish_state(w, "data_graph", 100)
+    _publish_state(w, "data_graph", 50, done=True)
+    w.pusher.fail_on = {w.pusher.calls + 2}
+    assert w.invoke()["status"] == "push_failed"
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"] and w.checkpoint()["anchors"][DS_TOPIC] == 0
+    w.org.first_delay.clear()
+    w.org.publish("data_stream", ds_event(9), created_ms=int((time.time() - 300) * 1000))
+    _expire_push_backoff(w)
+    w.invoke()
+    assert f"{DS_ID}:{T0 + 9000}" in {r["run_source_id"] for r in w.pusher.runs}
+
+
+def test_a_failed_push_during_the_re_read_does_not_record_the_rejected_position():
+    """The events after it are not collected yet: the next invocation starts the re-read again."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=2)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.publish("data_stream", ds_event(3))
+    w.pusher.fail_on = {w.pusher.calls + 1}
+    assert w.invoke()["status"] == "push_failed"
+    assert replay_of(w, "data_stream") == last and w.checkpoint()["rejected_positions"] == {}
+    _expire_push_backoff(w)
+    w.invoke()
+    assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 3000}"
+
+
+@pytest.mark.parametrize("saved_age_h", [1.5, 30])
+def test_reading_the_rejected_position_again_does_not_age_the_read_time(saved_age_h, caplog):
+    """Its event is old, but the channel is still read to its end every minute."""
+    w = World(jobs=JOBS)
+    seed(w)
+    old_ms = int((time.time() - 40 * 3600) * 1000)
+    w.org.publish("data_stream", ds_event(1), created_ms=old_ms)
+    last = w.org.publish("data_stream", ds_event(2), created_ms=old_ms + 1000)
+    w.invoke()
+    saved = time.time() - saved_age_h * 3600
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(saved)}})
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(saved, abs=0.01)  # neither older nor newer yet
+    w.invoke()  # only the event at the rejected position again
+    read_at = _read_at(w, "data_stream")
+    assert time.time() - read_at < 60
+
+
+def test_the_read_time_is_refreshed_after_a_re_read_cut_by_the_read_budget(caplog):
+    """The cut read drops the time and the next one gives the old time of the last event: the runs that only
+    receive the event at the rejected position again must make it current, or an expiry looks like a gap."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_backlog(w, 150, hours_ago=3)
+    w.invoke()
+    last = replay_of(w, "data_stream")
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(time.time() - 90)}})
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.cfg.read_budget_seconds, w.cfg.quiet_seconds = 1.0, 30.0
+    w.org.batch_gap[DS_TOPIC] = 60.0
+    assert w.invoke()["read"] == "budget"
+    assert _read_at(w, "data_stream") is None
+    w.cfg.quiet_seconds = 0.2
+    w.invoke()  # reaches the rejected position
+    assert time.time() - _read_at(w, "data_stream") > 2.9 * 3600  # not newer than the last event read
+    w.invoke()  # receives only that event again
+    assert time.time() - _read_at(w, "data_stream") < 60
+    w.org.rejected_replay_ids.add(rid_bytes(last - 1))  # this position expires too
     caplog.clear()
     with caplog.at_level(logging.INFO):
         w.invoke()
-    assert [p for t, _, p in w.org.subscribes if t == DS_TOPIC][-1] == 1  # EARLIEST, no rejection
-    assert _summary_counters(caplog)["replay"] == {"reread_events": 2}
+    assert _summary_counters(caplog)["replay"]["expired_after_quiet"] == 1
+    assert not _summary_counters(caplog)["errors"]
+
+
+def test_a_re_read_that_pauses_at_an_older_rejected_position_gives_no_newer_read_time():
+    """The history after it is not read again yet, so the time must not pass the last event read."""
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_backlog(w, 150, hours_ago=3)
+    w.invoke()
+    last = replay_of(w, "data_stream")
+    older = {"at": _iso(time.time() - 3600), "read_again": True}
+    w.s3.put_json(
+        "checkpoint.json",
+        {
+            **w.checkpoint(),
+            "read_at": {DS_TOPIC: _iso(time.time() - 5400)},
+            "rejected_positions": {DS_TOPIC: {base64.b64encode(rid_bytes(100)).decode(): older}},
+        },
+    )
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.batch_gap[DS_TOPIC] = 1.0  # the first batch ends at the older rejected position
+    w.invoke()
+    assert replay_of(w, "data_stream") == 99
+    assert time.time() - _read_at(w, "data_stream") > 2.9 * 3600
+
+
+def test_a_new_undecodable_event_after_the_repeated_one_gives_no_newer_read_time():
+    w = World(jobs=JOBS)
+    seed(w)
+    _publish_backlog(w, 2, hours_ago=3)
+    w.invoke()
+    w.org.rejected_replay_ids.add(rid_bytes(replay_of(w, "data_stream")))
+    w.invoke()
+    w.invoke()  # receives only the event at the rejected position
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(time.time() - 5400)}})
+    w.org.events[DS_TOPIC].append((w.org._next, b"\xff\xff\xff"))  # not valid Avro
+    w.org._next += 1
+    w.invoke()
+    assert replay_of(w, "data_stream") == w.org._next - 1
+    assert time.time() - _read_at(w, "data_stream") > 1.4 * 3600
+
+
+def test_a_rejected_position_whose_event_expired_does_not_age_the_read_time_of_a_later_re_read(caplog):
+    """A quiet expiry leaves a remembered position whose event never comes again."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    w.invoke()  # the quiet expiry
+    created = int((time.time() - 60 * 3600) * 1000)
+    w.org.publish("data_stream", ds_event(1), created_ms=created)
+    last = w.org.publish("data_stream", ds_event(2), created_ms=created + 1000)
+    w.invoke()
+    saved = time.time() - 120
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(saved)}})
+    assert [p["read_again"] for p in w.checkpoint()["rejected_positions"][DS_TOPIC].values()] == [False]
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(saved, abs=0.01)
+    w.org.rejected_replay_ids.add(rid_bytes(last - 1))
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    counters = _summary_counters(caplog)
+    assert counters["replay"] == {"expired_after_quiet": 1, "reread_events": 2} and not counters["errors"]
+
+
+def test_the_latest_rejected_position_is_the_last_one_added_whatever_its_time():
+    """Two rejections can have the same time, or the clock can step back between them."""
+    w = World(jobs=JOBS)
+    seed(w)
+    created = int((time.time() - 60 * 3600) * 1000)
+    w.org.publish("data_stream", ds_event(1), created_ms=created)
+    last = w.org.publish("data_stream", ds_event(2), created_ms=created + 1000)
+    w.invoke()
+    saved = time.time() - 120
+    expired = {base64.b64encode(rid_bytes(0)).decode(): {"at": _iso(time.time() + 60), "read_again": False}}
+    w.s3.put_json(
+        "checkpoint.json",
+        {**w.checkpoint(), "read_at": {DS_TOPIC: _iso(saved)}, "rejected_positions": {DS_TOPIC: expired}},
+    )
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert _read_at(w, "data_stream") == pytest.approx(saved, abs=0.01)
+
+
+def test_old_and_malformed_rejected_positions_are_forgotten():
+    w = World(jobs=JOBS)
+    now = time.time()
+    keep = {"at": _iso(now - 3 * 86400), "read_again": True}
+    old = {"at": _iso(now - 5 * 86400), "read_again": True}
+    seed(
+        w,
+        rejected_positions={
+            DS_TOPIC: {"a2VlcA==": keep, "b2xk": old, "YmFk": "fake", "YmFkMg==": {"at": 1}},
+            TOPICS["data_graph"]: ["fake"],
+            "/event/Fake__e": {"a2VlcA==": keep},
+        },
+    )
+    w.org.publish("data_stream", ds_event(1))
+    assert w.invoke()["status"] == "ok"
+    assert w.checkpoint()["rejected_positions"] == {DS_TOPIC: {"a2VlcA==": keep}}
+    seed(w, rejected_positions=["fake"])
+    assert w.invoke()["status"] == "ok"
+
+
+def test_a_second_rejection_sends_the_end_of_the_run_again_too():
+    """The second re-read shows the run as in progress again, so its end must follow again."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.publish("data_stream", ds_event(1))
+    w.org.publish("data_stream", ds_event(2, status="IN_PROGRESS"))
+    last = w.org.publish("data_stream", ds_event(2))  # the end of the same run
+    w.invoke()
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    assert replay_of(w, "data_stream") == last - 1
+    w.org.rejected_replay_ids.add(rid_bytes(last - 1))
+    for _ in range(3):
+        w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["success", "in_progress", "success"] * 3
+
+
+def test_an_event_delivered_again_at_a_rejected_position_proves_the_token():
+    w = World(jobs=JOBS)
+    _busy_then_silence(w)
+    w.org.rejected_replay_ids.add(rid_bytes(w.org.events[DS_TOPIC][-1][0]))
+    for _ in range(6):  # past the silence that leads to a check
+        assert _run(w)["token_check"] == "skipped_events_recent"
+    assert w.sfdc.calls == []
+
+
+def test_the_number_of_rejected_positions_remembered_is_the_one_in_the_guide():
+    assert handler_module.MAX_REJECTED_POSITIONS == 200
+
+
+def test_rejected_positions_keep_the_newest_past_the_cap(monkeypatch, caplog):
+    monkeypatch.setattr(handler_module, "MAX_REJECTED_POSITIONS", 2)
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=5)
+    w.org.rejected_replay_ids |= {rid_bytes(last - i) for i in range(3)}
+    for _ in range(2):
+        w.invoke()
+    assert "too many rejected positions" not in caplog.text  # full, but none forgotten yet
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert "too many rejected positions" in caplog.text
+    assert _summary_counters(caplog)["replay"]["rejected_positions_full"] == 1
+    assert set(w.checkpoint()["rejected_positions"][DS_TOPIC]) == {
+        base64.b64encode(rid_bytes(last - i)).decode() for i in (1, 2)
+    }
+
+
+def test_a_position_rejected_again_counts_as_the_newest_past_the_cap(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_REJECTED_POSITIONS", 2)
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=5)
+    again, other, before = (base64.b64encode(rid_bytes(i)).decode() for i in (last, last - 3, last - 1))
+    remembered = {
+        again: {"at": _iso(time.time() - 7200), "read_again": True},
+        other: {"at": _iso(time.time() - 3600), "read_again": True},
+    }
+    w.s3.put_json("checkpoint.json", {**w.checkpoint(), "rejected_positions": {DS_TOPIC: remembered}})
+    w.org.rejected_replay_ids |= {rid_bytes(last), rid_bytes(last - 1)}
+    w.invoke()
+    assert list(w.checkpoint()["rejected_positions"][DS_TOPIC]) == [other, again]
+    w.invoke()  # the event before is rejected too: past the cap
+    assert list(w.checkpoint()["rejected_positions"][DS_TOPIC]) == [again, before]
+
+
+def test_past_the_cap_a_new_event_is_still_collected_and_ends_the_re_reads(monkeypatch):
+    monkeypatch.setattr(handler_module, "MAX_REJECTED_POSITIONS", 2)
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=6)
+    w.org.rejected_replay_ids |= {rid_bytes(last - i) for i in range(5)}
+    for _ in range(7):
+        w.invoke()
+    new = w.org.publish("data_stream", ds_event(7))
+    w.invoke()
+    assert w.pusher.runs[-1]["run_source_id"] == f"{DS_ID}:{T0 + 7000}" and replay_of(w, "data_stream") == new
+    w.org.subscribes.clear()
+    w.invoke()
+    assert _subscribed_from(w) == [new]
+
+
+def test_a_re_read_delivered_only_in_the_next_run_is_counted_there(caplog):
+    """The rejected run received nothing in time, so the next one reads the history from EARLIEST."""
+    w = World(jobs=JOBS)
+    last = _quiet_channel_with_retained_history(w, n=3)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.first_delay[DS_TOPIC] = 30.0
+    w.invoke()
+    assert DS_TOPIC not in w.checkpoint()["replay_ids"]
+    w.org.first_delay.clear()
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        w.invoke()
+    assert _summary_counters(caplog)["replay"] == {"reread_events": 3}
     lines = _reread_lines(caplog)
-    assert len(lines) == 1 and lines[0].reread_events == 2 and lines[0].complete is True
-    assert len(w.pusher.runs) - pushed_before == 2  # unchanged: the runs are sent again
+    assert len(lines) == 1 and lines[0].complete is True
+    assert replay_of(w, "data_stream") == last - 1
 
 
 def test_a_possible_gap_is_not_reported_as_a_re_read(caplog):
@@ -2259,8 +2663,127 @@ def test_a_re_read_stopped_by_the_read_budget_says_it_continues(caplog):
     caplog.clear()
     with caplog.at_level(logging.INFO):
         w.invoke()
-    assert replay_of(w, "data_stream") == last
+    assert replay_of(w, "data_stream") == last - 1  # the rejected position is not saved again
     assert not _reread_lines(caplog) and not _summary_counters(caplog)["replay"]
+
+
+# --- Data Graph and Search Index runs around a rejected position ----------------------------------------
+
+STATE_CHANGE_CHANNELS = pytest.mark.parametrize("channel", ["data_graph", "search_index"])
+
+
+def _state_change(channel: str, status: str, at_ms: int) -> dict:
+    """An event of a Data Graph or Search Index; its time field is the time of this status change."""
+    if channel == "data_graph":
+        tags = json.dumps({"cdp.owner": "DATA_GRAPH", "cdp.dg.name": DG_NAME})
+        return {"Tags": tags, "LastRunStatus": status, "LastRunTime": at_ms, "EventCreationDate": at_ms + 500}
+    return {"ApiName": SI_NAME, "RuntimeStatus": status, "IndexRefreshedOn": at_ms, "EventCreationDate": at_ms + 500}
+
+
+def _publish_state(w: World, channel: str, seconds_ago: float, done: bool = False) -> int:
+    status = {"data_graph": "SUCCESS", "search_index": "READY"}[channel] if done else "PENDING"
+    at_ms = int((time.time() - seconds_ago) * 1000)
+    return w.org.publish(channel, _state_change(channel, status, at_ms), created_ms=at_ms + 500)
+
+
+def _finished_run(w: World, channel: str) -> tuple[int, str]:
+    """Collect one run that opened and closed; return its last replay id and its run id."""
+    _publish_state(w, channel, 900)
+    last = _publish_state(w, channel, 600, done=True)
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success"]
+    (run_id,) = {r["run_source_id"] for r in w.pusher.runs}
+    return last, run_id
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_finished_run_is_sent_again_once_and_whole(channel):
+    """Never its opening event alone, which would show the run as in progress."""
+    w = World(jobs=JOBS)
+    seed(w)
+    last, run_id = _finished_run(w, channel)
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.org.subscribes.clear()
+    for _ in range(5):
+        w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success"] * 2
+    assert {r["run_source_id"] for r in w.pusher.runs} == {run_id} and w.checkpoint()["open_runs"] == {}
+    assert _subscribed_from(w, TOPICS[channel]) == [last, None] + [last - 1] * 4
+
+
+@pytest.mark.parametrize("gap_s", [5, 300])
+@pytest.mark.parametrize("rejected_back", [0, 1, 2])
+@STATE_CHANGE_CHANNELS
+def test_wherever_the_rejected_position_falls_each_run_keeps_its_id_and_status(channel, rejected_back, gap_s):
+    """The position can be an opening or a closing event, of the last run or the one before."""
+    w = World(jobs=JOBS)
+    seed(w)
+    start = 10 * gap_s + 100
+    first = int((time.time() - start) * 1000)
+    ids = [_publish_state(w, channel, start)]
+    at_ms = int((time.time() - start + gap_s) * 1000)
+    ids.append(w.org.publish(channel, _state_change(channel, "FAILED", at_ms), created_ms=at_ms + 500))
+    second = int((time.time() - start + 2 * gap_s) * 1000)
+    ids.append(_publish_state(w, channel, start - 2 * gap_s))
+    # Read up to the rejected position only: the rest is published after it.
+    later = w.org.events[TOPICS[channel]][3 - rejected_back :]
+    del w.org.events[TOPICS[channel]][3 - rejected_back :]
+    w.invoke()
+    w.org.rejected_replay_ids.add(rid_bytes(ids[2 - rejected_back]))
+    for _ in range(3):
+        w.invoke()
+    w.org.events[TOPICS[channel]].extend(later)
+    w.invoke()
+    _publish_state(w, channel, start - 3 * gap_s, done=True)
+    w.invoke()
+    final = {r["run_source_id"]: r["status"] for r in w.pusher.runs}
+    assert sorted(final.values()) == ["failed", "success"] and w.checkpoint()["open_runs"] == {}
+    by_start = sorted(final.items(), key=lambda kv: int(kv[0].split(":")[1]))
+    assert [s for _, s in by_start] == ["failed", "success"]
+    assert (
+        abs(int(by_start[0][0].split(":")[1]) - first) < 1000 and abs(int(by_start[1][0].split(":")[1]) - second) < 1000
+    )
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_run_open_at_the_rejection_is_closed_under_its_own_id(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    opened = _publish_state(w, channel, 900)
+    w.invoke()
+    w.org.rejected_replay_ids.add(rid_bytes(opened))
+    _publish_state(w, channel, 600, done=True)
+    w.invoke()
+    assert [r["status"] for r in w.pusher.runs] == ["in_progress", "success"]
+    assert len({r["run_source_id"] for r in w.pusher.runs}) == 1
+
+
+@STATE_CHANGE_CHANNELS
+def test_a_quiet_channel_of_an_earlier_version_is_rejected_only_once(channel):
+    """No last event time and nothing kept: the rejected position is dropped all the same."""
+    w = World(jobs=JOBS)
+    seed(w)
+    w.org.rejected_replay_ids.add(rid_bytes(0))
+    for _ in range(3):
+        w.invoke()
+    assert _subscribed_from(w, TOPICS[channel]) == [0, None, None, None]
+    assert w.checkpoint()["anchors"][TOPICS[channel]] == 0
+    _publish_state(w, channel, 600)  # older than any first-run limit
+    w.invoke()
+    assert len(w.pusher.runs) == 1
+
+
+@STATE_CHANGE_CHANNELS
+def test_an_event_published_after_a_re_read_that_ends_at_the_rejected_position_is_collected(channel):
+    w = World(jobs=JOBS)
+    seed(w)
+    last, _ = _finished_run(w, channel)
+    w.org.events[TOPICS[channel]].pop(0)  # the rejected position is the only event kept
+    w.org.rejected_replay_ids.add(rid_bytes(last))
+    w.invoke()
+    _publish_state(w, channel, 120)  # before the next invocation, by more than a first run allows
+    w.invoke()
+    assert w.pusher.runs[-1]["status"] == "in_progress"
 
 
 def _read_at(world: World, channel: str) -> float | None:
