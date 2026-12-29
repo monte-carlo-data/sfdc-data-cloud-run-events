@@ -549,7 +549,7 @@ two deployments and keep the permissions in the first one:
    - `interface`: Lambda left it behind. [Delete it by hand](#delete-interfaces-left-behind).
 3. Deploy again with `KeepVpcPermissions=false`, or without `keep_vpc_permissions`, to remove the
    EC2 permissions from the role. `aws cloudformation deploy` keeps the value `true` until you change
-   it.
+   it. Terraform shows a warning at every plan and apply until you remove `keep_vpc_permissions`.
 
 Outside a VPC the kept permissions are only for Lambda: the role still denies them to the function's
 own code. While the function is in a VPC, the option changes nothing.

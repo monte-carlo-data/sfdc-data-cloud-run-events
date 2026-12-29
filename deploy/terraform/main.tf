@@ -15,6 +15,15 @@ locals {
   grant_vpc_permissions = local.use_vpc || var.keep_vpc_permissions
 }
 
+# A reminder at every plan and apply, not an error: the option is only needed until Lambda has deleted
+# the function's network interfaces.
+check "keep_vpc_permissions_is_temporary" {
+  assert {
+    condition     = local.use_vpc || !var.keep_vpc_permissions
+    error_message = "The function is outside a VPC and keep_vpc_permissions still keeps its role's EC2 permissions. Once Lambda has deleted the function's network interfaces, remove keep_vpc_permissions and apply again; see \"Leave the VPC\" in docs/deployment.md."
+  }
+}
+
 # State bucket (only when state_bucket_name is not given)
 
 resource "aws_s3_bucket" "state" {

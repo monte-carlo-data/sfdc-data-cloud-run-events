@@ -159,6 +159,9 @@ run "leaving_a_vpc_can_keep_the_ec2_permissions" {
     keep_vpc_permissions = true
   }
 
+  # Only a warning in a real plan or apply; terraform test counts it as a failure.
+  expect_failures = [check.keep_vpc_permissions_is_temporary]
+
   assert {
     condition     = length(aws_lambda_function.this.vpc_config) == 0
     error_message = "keep_vpc_permissions must not keep the function in a VPC"
