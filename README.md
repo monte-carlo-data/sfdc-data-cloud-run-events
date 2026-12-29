@@ -160,9 +160,7 @@ to the release now there, or delete the tag as well and publish again so the tag
 **What the notes must say.** Anything that changes what a customer has to do: a new required input
 or setting, a changed default, a removed input. When a release needs the module or template of the
 same release (new inputs, new alarms that read new log lines), say so, so that nobody pairs an older
-module `?ref=` with the new zip. The first release after 0.4.0 must say that the Terraform
-`package_version` is now required and has no default: a configuration that relied on the default
-fails at `terraform plan` until it sets `package_version`.
+module `?ref=` with the new zip.
 
 **If the workflow fails** after you published, the release has no files or only some, and the
 workflow replaces the notice with a warning not to deploy the release; it stays a pre-release, so it
