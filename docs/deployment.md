@@ -448,8 +448,8 @@ checksum check still applies.
 
 The VPC option is in the template and the module of 0.4.0 and later. The template and the module of
 0.3.1 and earlier don't have these inputs, and run the function outside any VPC.
-`KeepVpcPermissions` / `keep_vpc_permissions`, used to [leave the VPC](#leave-the-vpc), came after
-0.4.1.
+`KeepVpcPermissions` / `keep_vpc_permissions`, used to [leave the VPC](#leave-the-vpc), is in
+0.5.0 and later.
 
 If your AWS policy requires Lambda functions to run in a VPC, give the function subnets and
 security groups: `SubnetIds` and `SecurityGroupIds` (comma-separated, no spaces) with
@@ -513,7 +513,7 @@ behind, and they block deleting the subnets and security groups they use. To avo
 two deployments and keep the permissions in the first one:
 
 1. Empty both VPC values and set `KeepVpcPermissions` / `keep_vpc_permissions` to true, in the same
-   deployment. If you run 0.4.1 or earlier, use a later version's template or module for it. From
+   deployment. If you run 0.4.1 or earlier, use the template or module of 0.5.0 or later for it. From
    then on the runs reach Salesforce and Monte Carlo from outside your VPC. If you don't want that,
    for example because you are about to remove the deployment, also [pause](#pause-and-resume) in
    this deployment: `ScheduleState=DISABLED` / `schedule_enabled = false`.
@@ -821,18 +821,20 @@ clear before the stalled runs are pushed (they are still retried). The other way
 by an earlier version clears only when a push is accepted, Salesforce no longer keeps the saved
 position, or that event type is no longer collected.
 
-Releases up to 0.4.1 can also read a `checkpoint.json` saved by a later one. They ignore the rejected
-positions it holds (`rejected_positions`) and drop them, so they read the history again as described in
-[Expired positions](#expired-positions). If a channel is still on the event before a rejected position
-when you roll back, the older release also takes the rejected event for a new one and sends it once more.
-For a Data Stream that updates the same run. For a Data Graph or a Search Index, an event that ended a
-run then appears as one extra run, with another id. To avoid it, roll back after a new event has arrived
-on that channel. A later upgrade starts without the rejected positions.
+Releases up to 0.4.1 can also read a `checkpoint.json` saved by 0.5.0 or later. They ignore the
+rejected positions it holds (`rejected_positions`) and drop them, so they read the history again as
+described in [Expired positions](#expired-positions). If a channel is still on the event before a
+rejected position when you roll back, the older release also takes the rejected event for a new one
+and sends it once more. For a Data Stream that updates the same run. For a Data Graph or a Search
+Index, an event that ended a run then appears as one extra run, with another id. To avoid it, roll
+back after a new event has arrived on that channel. A later upgrade starts without the rejected
+positions.
 
 The template and the module of 0.3.1 and earlier have no VPC inputs. If the function runs in a VPC,
 rolling back to them takes it out of the VPC and leaves its network interfaces behind. To avoid that,
-[leave the VPC](#leave-the-vpc) first, with a version later than 0.4.1 (upgrade to one if you run
-0.4.0 or 0.4.1), and roll back once the interfaces are gone. Otherwise, [delete them by hand](#delete-interfaces-left-behind).
+[leave the VPC](#leave-the-vpc) first, with 0.5.0 or later (upgrade first if you run 0.4.0 or
+0.4.1), and roll back once the interfaces are gone. Otherwise,
+[delete them by hand](#delete-interfaces-left-behind).
 
 ## Pause and resume
 
@@ -1430,8 +1432,8 @@ keeps the events around it. The `invocation summary` line counts each one:
 |---|---|
 | `replay.expired_after_quiet` | Salesforce rejected the channel's saved position, and the collector had read the channel to its end within the last 48 hours: no event was missed (logged as a warning). Usually the channel had no event for longer than Salesforce keeps events |
 | `errors.replay_id_invalid` | The collector had not read the channel to its end within the last 48 hours (or doesn't know when it last did): events from before the oldest one Salesforce keeps may be missing (logged as an error) |
-| `replay.rejected_positions_full` | Releases after 0.4.1. Salesforce rejected more than 200 positions of one channel within four days, more than the collector remembers (logged as a warning, see below) |
-| `replay.reread_events` | Releases after 0.4.0. At least this many events Salesforce delivered again after a rejected position that the collector had already read (logged as a warning, see below) |
+| `replay.rejected_positions_full` | 0.5.0 and later. Salesforce rejected more than 200 positions of one channel within four days, more than the collector remembers (logged as a warning, see below) |
+| `replay.reread_events` | 0.4.1 and later. At least this many events Salesforce delivered again after a rejected position that the collector had already read (logged as a warning, see below) |
 
 In both cases the collector reads the channel again from the oldest event Salesforce keeps.
 
@@ -1689,7 +1691,7 @@ with a `level` and a `msg`.
 | `Monte Carlo rejected a run as invalid; skipped it` error; `runs.skipped_invalid` in the invocation summary | Monte Carlo refused that run's values, so the collector skipped it: it never appears in Monte Carlo. `rejected_fields` says which field Monte Carlo refused and why. Send the line to Monte Carlo support; runs after it are not affected |
 | Throttles alarm | Invocations couldn't start because the previous one was still running (each waits up to 60 s, then is dropped), or the emergency stop is on. Occasional throttles are harmless; the next run catches up |
 | `saved replay id expired after a quiet period` warning; `replay.expired_after_quiet` in the invocation summary | Salesforce no longer accepts a channel's saved position, and the collector had read that channel to its end within the last 48 hours, so every event after the position is still kept: no event was missed. The collector reads the channel from the oldest event Salesforce keeps. Usually the channel had no event for longer than Salesforce keeps events (about 72 hours), which is common for Search Indexes and Data Graphs: the oldest kept event is then newer than the expired position, the next event is collected as usual, and there is nothing to do. If Salesforce rejected the position while it still kept older events, the collector also reads events it had already read, and the `re-read events already collected after a rejected saved position` warning below follows (see [Expired positions](#expired-positions)) |
-| `re-read events already collected after a rejected saved position` warning; `replay.reread_events` in the invocation summary | Salesforce rejected a channel's saved position while it still kept older events, so it delivered events the collector had already read again: `reread_events` is at least how many in this run (see [Expired positions](#expired-positions) for what is not counted). They count against the org's event delivery allocation; their runs are sent again. A run sent again with the same id is updated in Monte Carlo, not duplicated; for an exception with Data Graphs and Search Indexes, see [Expired positions](#expired-positions). `complete: false` means the run ended before the re-read did: it continues in the next runs, which don't count it. In releases up to 0.4.1 both warnings can repeat until a new event arrives on the channel; later releases read the history again only once for each rejected position, up to 200 positions of one channel within four days (after that, `too many rejected positions to remember` is logged). Nothing to do for a single occurrence. If it repeats, check that nothing else writes `checkpoint.json` (see [Expired positions](#expired-positions)) |
+| `re-read events already collected after a rejected saved position` warning; `replay.reread_events` in the invocation summary | Salesforce rejected a channel's saved position while it still kept older events, so it delivered events the collector had already read again: `reread_events` is at least how many in this run (see [Expired positions](#expired-positions) for what is not counted). They count against the org's event delivery allocation; their runs are sent again. A run sent again with the same id is updated in Monte Carlo, not duplicated; for an exception with Data Graphs and Search Indexes, see [Expired positions](#expired-positions). `complete: false` means the run ended before the re-read did: it continues in the next runs, which don't count it. In releases up to 0.4.1 both warnings can repeat until a new event arrives on the channel; 0.5.0 and later read the history again only once for each rejected position, up to 200 positions of one channel within four days (after that, `too many rejected positions to remember` is logged). Nothing to do for a single occurrence. If it repeats, check that nothing else writes `checkpoint.json` (see [Expired positions](#expired-positions)) |
 | `saved replay id rejected (expired or invalid)` error ending in `(gap)`; `errors.replay_id_invalid` in the invocation summary | The saved position of a channel had expired, and the collector had not read that channel to its end in the last 48 hours. The collector re-reads every event Salesforce still keeps. Runs older than that (about 72 hours) are missing in Monte Carlo, and a finished run can show as in progress until its end event is read again. If the last read was less than 72 hours before, nothing may have been lost: the collector reports a possible gap because it cannot tell. Some cases log this once although nothing was lost, for example a quiet channel after a pause of more than about an hour or after an upgrade; see [Expired positions](#expired-positions) |
 | `auth.token_rejected_rest` or `auth.token_rejected_pubsub` in the invocation summary | Salesforce stopped accepting the access token before it expired, for example because a session of the same user ended elsewhere. The collector logs in again in the same run and reads normally, so occasional counts are expected. Runs read in the minutes before were delayed by a few minutes (see [The access token check](#the-access-token-check)). A count in every run means each new token is rejected too: check the integration user's session settings and that no other process revokes its tokens |
 | `auth.token_rejected_pubsub` and `errors.pubsub_internal` in most runs, with `pubsub rejected a new access token` warnings | The Pub/Sub API refuses even a new token. Salesforce documents this error for sessions locked to the IP address they started from (Setup, Session Settings, *Lock sessions to the IP address from which they originated*): the function's outbound IP address can change between calls. Turn that setting off for the integration user's sessions, or ask Salesforce support. The collector keeps its position and logs in at most once every 5 minutes meanwhile |
@@ -1726,7 +1728,7 @@ with a `level` and a `msg`.
 | `StatePrefix` | `state_prefix` | `sfdc-run-events/` | Key prefix for state objects |
 | `SubnetIds` | `subnet_ids` | — | Subnets to run the function in a VPC; comma-separated for CloudFormation, a list for Terraform (see [Run it in a VPC](#run-it-in-a-vpc)). 0.4.0 and later |
 | `SecurityGroupIds` | `security_group_ids` | — | Security groups for the function in a VPC; set together with the subnets. 0.4.0 and later |
-| `KeepVpcPermissions` | `keep_vpc_permissions` | `false` | `true` keeps the role's EC2 network interface permissions after the function leaves the VPC, until Lambda has deleted its interfaces (see [Leave the VPC](#leave-the-vpc)). Later than 0.4.1 |
+| `KeepVpcPermissions` | `keep_vpc_permissions` | `false` | `true` keeps the role's EC2 network interface permissions after the function leaves the VPC, until Lambda has deleted its interfaces (see [Leave the VPC](#leave-the-vpc)). 0.5.0 and later |
 | `CreateLogGroup` | `create_log_group` | `true` | `false` for a second deployment in the account and region |
 | `LogRetentionDays` | `log_retention_days` | `30` | Log retention |
 | `PushStalledAlarmSeconds` | `push_stalled_alarm_seconds` | `1800` | How long runs may wait to reach Monte Carlo before the push-stalled alarm fires (minimum 300) |
