@@ -130,6 +130,51 @@ run "in_a_vpc" {
   }
 }
 
+run "in_a_vpc_keeping_the_ec2_permissions_changes_nothing" {
+  command = plan
+
+  variables {
+    subnet_ids           = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+    security_group_ids   = ["sg-0123456789abcdef0"]
+    keep_vpc_permissions = true
+  }
+
+  assert {
+    condition     = aws_lambda_function.this.vpc_config[0].subnet_ids == toset(["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]) && aws_lambda_function.this.vpc_config[0].security_group_ids == toset(["sg-0123456789abcdef0"])
+    error_message = "keep_vpc_permissions must not take the function out of its VPC"
+  }
+  assert {
+    condition = sort([
+      for st in data.aws_iam_policy_document.function.statement : st.sid
+      if startswith(coalesce(st.sid, ""), "VpcNetworkInterfaces")
+    ]) == sort(["VpcNetworkInterfaces", "VpcNetworkInterfacesNotFromCode"])
+    error_message = "in a VPC keep_vpc_permissions must not add or repeat a statement"
+  }
+}
+
+run "leaving_a_vpc_can_keep_the_ec2_permissions" {
+  command = plan
+
+  variables {
+    keep_vpc_permissions = true
+  }
+
+  # Only a warning in a real plan or apply; terraform test counts it as a failure.
+  expect_failures = [check.keep_vpc_permissions_is_temporary]
+
+  assert {
+    condition     = length(aws_lambda_function.this.vpc_config) == 0
+    error_message = "keep_vpc_permissions must not keep the function in a VPC"
+  }
+  assert {
+    condition = toset([
+      for st in data.aws_iam_policy_document.function.statement : "${coalesce(st.effect, "Allow")} ${st.sid}"
+      if startswith(coalesce(st.sid, ""), "VpcNetworkInterfaces")
+    ]) == toset(["Allow VpcNetworkInterfaces", "Deny VpcNetworkInterfacesNotFromCode"])
+    error_message = "with keep_vpc_permissions the role must keep both EC2 network interface statements"
+  }
+}
+
 run "subnets_without_security_groups_are_refused" {
   command = plan
 

@@ -53,8 +53,8 @@ def _intrinsic(loader, suffix, node):
         value = loader.construct_sequence(node, deep=True)
     else:
         value = loader.construct_mapping(node, deep=True)
-    if suffix == "Ref":
-        return {"Ref": value}
+    if suffix in ("Ref", "Condition"):
+        return {suffix: value}
     if suffix == "GetAtt" and isinstance(value, str):
         value = value.split(".", 1)
     return {f"Fn::{suffix}": value}
@@ -190,6 +190,27 @@ def test_in_a_vpc_the_function_gets_the_subnets_groups_and_ec2_permissions():
         },
     }
     assert _rules_pass(template, SubnetIds=SUBNETS, SecurityGroupIds=GROUPS)
+
+
+def test_leaving_a_vpc_can_keep_the_ec2_permissions():
+    template = _template()
+    _, in_vpc = _resolve(template, SubnetIds=SUBNETS, SecurityGroupIds=GROUPS)
+    _, left = _resolve(template, KeepVpcPermissions="true")
+    _, never = _resolve(template)
+
+    # The update that leaves changes the function only; the one that drops the permissions, the
+    # role only.
+    assert [name for name in in_vpc if in_vpc[name] != left[name]] == ["Function"]
+    assert "VpcConfig" not in left["Function"]["Properties"]
+    assert [name for name in left if left[name] != never[name]] == ["FunctionRole"]
+    assert _vpc_statements(never) == []
+
+
+def test_in_a_vpc_keeping_the_ec2_permissions_changes_nothing():
+    template = _template()
+    _, default = _resolve(template, SubnetIds=SUBNETS, SecurityGroupIds=GROUPS)
+    _, kept = _resolve(template, SubnetIds=SUBNETS, SecurityGroupIds=GROUPS, KeepVpcPermissions="true")
+    assert kept == default
 
 
 @pytest.mark.parametrize(

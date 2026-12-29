@@ -15,7 +15,7 @@ Metadata:
       - Label: { default: Collector }
         Parameters: [FunctionName, ScheduleState, JobRefreshSeconds, TokenCheckAfterSilenceSeconds, TokenCheckIntervalSeconds, StateBucketName, StatePrefix]
       - Label: { default: Network }
-        Parameters: [SubnetIds, SecurityGroupIds]
+        Parameters: [SubnetIds, SecurityGroupIds, KeepVpcPermissions]
       - Label: { default: Logs and alarms }
         Parameters: [CreateLogGroup, LogRetentionDays, PushStalledAlarmSeconds, AlarmSnsTopicArn]
       - Label: { default: Monte Carlo support access }
@@ -150,6 +150,15 @@ Parameters:
       SubnetIds is empty.
     AllowedPattern: '^(sg-[0-9a-f]+(,sg-[0-9a-f]+){0,4})?$'
     ConstraintDescription: must be empty or up to 5 security group ids separated by commas, without spaces.
+  KeepVpcPermissions:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set to true in the update that takes the function out of a VPC (SubnetIds and
+      SecurityGroupIds emptied), so its role keeps the EC2 network interface permissions Lambda
+      needs to delete the function's interfaces. Set it back to false once they are gone; see
+      "Leave the VPC" in docs/deployment.md. Changes nothing while the function is in a VPC.
 
   CreateLogGroup:
     Type: String
@@ -203,6 +212,9 @@ Conditions:
   UseVpc: !And
     - !Not [!Equals [!Ref SubnetIds, ""]]
     - !Not [!Equals [!Ref SecurityGroupIds, ""]]
+  GrantVpcPermissions: !Or
+    - !Condition UseVpc
+    - !Equals [!Ref KeepVpcPermissions, "true"]
 
 Resources:
   StateBucket:
@@ -317,14 +329,15 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/montecarlo/sfdc-run-events:*"
-              # Only in a VPC: Lambda uses the function's role to create and delete its network
-              # interfaces in the subnets. The same EC2 actions as the AWS managed policy
-              # AWSLambdaVPCAccessExecutionRole; EC2 doesn't let them be limited to given subnets
-              # for Lambda. When the function leaves the VPC or the stack is deleted, these
-              # statements go with the role update or deletion, which can come before Lambda has
-              # deleted the interfaces; see "Run it in a VPC" in docs/deployment.md.
+              # Only in a VPC, or with KeepVpcPermissions: Lambda uses the function's role to create
+              # and delete its network interfaces in the subnets. The same EC2 actions as the AWS
+              # managed policy AWSLambdaVPCAccessExecutionRole; EC2 doesn't let them be limited to
+              # given subnets for Lambda. Lambda deletes the interfaces some time after the function
+              # leaves the VPC. KeepVpcPermissions keeps these statements until then; without it
+              # they go in the same update and the interfaces are left behind. See "Leave the VPC"
+              # in docs/deployment.md.
               - !If
-                - UseVpc
+                - GrantVpcPermissions
                 - Sid: VpcNetworkInterfaces
                   Effect: Allow
                   Action:
@@ -340,7 +353,7 @@ Resources:
               # ec2:DetachNetworkInterface (as in AWS's example): the deny matches calls made with
               # the role from inside the function, not Lambda's calls for its interfaces.
               - !If
-                - UseVpc
+                - GrantVpcPermissions
                 - Sid: VpcNetworkInterfacesNotFromCode
                   Effect: Deny
                   Action:
